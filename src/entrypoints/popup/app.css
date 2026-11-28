@@ -15,6 +15,7 @@
   --pill-positive-bg: light-dark(#dcfae5, #142a1c);
   --pill-positive-ink: light-dark(#04250e, #6ee79c);
   --negative: light-dark(#c4242a, #f27478);
+  --danger-bg: light-dark(#c4242a, #b91c1c);
   --pill-negative-bg: light-dark(#ffedea, #32181a);
   --pill-negative-ink: light-dark(#831c1e, #fca5a5);
   --focus: light-dark(#1d5fbf, #7ab0ff);
@@ -112,6 +113,7 @@ html.is-popup .app {
   line-height: 1.2;
   color: var(--text);
   white-space: nowrap;
+  text-wrap: balance;
 }
 
 .bar-right {
@@ -151,6 +153,128 @@ html.is-popup .app {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── Scope Tabs ──────────────────────────────────────────────────────────── */
+
+.tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 38px;
+  padding: 0 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-list {
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+  height: 100%;
+}
+
+.tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: 500 13px/1 var(--font);
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab.is-active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--text);
+}
+
+.tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.tab-count {
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.tab-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--positive);
+}
+
+.scope-meta {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.env-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--ground);
+}
+
+.env-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--muted);
+  font: 500 12px/1 var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.env-pill:hover {
+  color: var(--text);
+}
+
+.env-pill.is-active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.env-pill:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
 }
 
 /* ── Ledger Table ────────────────────────────────────────────────────────── */
@@ -314,6 +438,24 @@ tbody tr.is-bad td.col-name {
   -webkit-text-security: none;
 }
 
+.cell-textarea {
+  height: 41px;
+  padding: 11px 10px;
+  line-height: 19px;
+  resize: none;
+  overflow-x: hidden;
+  overflow-y: hidden;
+}
+
+.cell-textarea:focus {
+  height: auto;
+  min-height: 41px;
+  max-height: 96px;
+  field-sizing: content;
+  white-space: pre-wrap;
+  overflow-y: auto;
+}
+
 .type-chip {
   display: inline-flex;
   align-items: center;
@@ -361,9 +503,8 @@ tbody tr.is-bad td.col-name {
   background: transparent;
   color: var(--muted);
   font: 400 16px/1 var(--font);
-  opacity: 0.45;
   cursor: pointer;
-  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 tbody tr:hover .remove,
@@ -393,6 +534,7 @@ tbody tr:focus-within .remove,
 
 .empty-hint p {
   margin: 0;
+  text-wrap: pretty;
 }
 
 .empty-hint .empty-sub {
@@ -436,6 +578,56 @@ tbody tr:focus-within .remove,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.banner-wrap {
+  border-top: 1px solid var(--border);
+}
+
+.banner-wrap .banner {
+  border-top: 0;
+}
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.banner-log-toggle {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid light-dark(rgb(0 0 0 / 0.14), rgb(255 255 255 / 0.16));
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: inherit;
+  font: 500 12px/1 var(--font);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.banner-log-toggle:hover {
+  background: light-dark(rgb(0 0 0 / 0.06), rgb(255 255 255 / 0.08));
+}
+
+.banner-log-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.log-drawer {
+  margin: 0;
+  padding-block: 8px 10px;
+  padding-inline: 36px 20px;
+  max-height: 112px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  background: var(--ground);
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font: 400 12px/1.5 var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .banner-dismiss {
@@ -576,9 +768,15 @@ tbody tr:focus-within .remove,
 }
 
 .btn.danger {
-  background: var(--negative);
+  background: var(--danger-bg);
   color: #ffffff;
   font-weight: 600;
+}
+
+.btn.danger:disabled {
+  background: var(--danger-bg);
+  color: #ffffff;
+  opacity: 0.6;
 }
 
 .btn.danger:hover:not(:disabled) {
@@ -618,6 +816,7 @@ tbody tr:focus-within .remove,
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
+  text-wrap: balance;
 }
 
 .dialog p {
@@ -625,6 +824,8 @@ tbody tr:focus-within .remove,
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .dialog-actions {
@@ -660,8 +861,25 @@ tbody tr:focus-within .remove,
   }
 
   .bar,
+  .tabs,
   .footer {
     padding-inline: 14px;
+  }
+
+  .tabs {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 38px;
+    padding-block: 6px;
+    row-gap: 6px;
+  }
+
+  .tab {
+    padding-block: 6px;
+  }
+
+  .scope-meta {
+    display: none;
   }
 
   .bar {

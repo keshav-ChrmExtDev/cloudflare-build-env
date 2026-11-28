@@ -1,18 +1,42 @@
 <script lang="ts">
-  import { NAME_RE, mergeEnv, parsePaste, toPayload, validateRows, type EnvVar } from '../../lib/env';
+  import { tick } from 'svelte';
+  import {
+    NAME_RE,
+    mergeEnv,
+    parsePaste,
+    toPayload,
+    validateRows,
+    type ActionResponse,
+    type EnvTarget,
+    type EnvVar,
+    type PingResponse,
+    type RunState,
+    type StopResponse,
+    type TargetStatus,
+  } from '../../lib/env';
 
   // ── Types ──────────────────────────────────────────────────────────────────
 
   type Feedback = { text: string; tone: 'ok' | 'error' | 'neutral' } | null;
+  type SectionTab = 'build' | 'runtime';
+  type EnvKind = 'production' | 'preview';
 
-  type CfResponse = {
-    ok: boolean;
-    found: boolean;
-    rows: number;
-    log: string[];
-    error?: string;
-    warning?: string;
-  };
+  type ListsState = Record<EnvTarget, EnvVar[]>;
+  type TargetsStatus = Record<EnvTarget, TargetStatus>;
+
+  const STORAGE_KEY = 'state';
+  const LEGACY_STORAGE_KEY = 'rows';
+  const PREVIEW_STORAGE_KEY = 'cf_worker_env_state';
+  const LEGACY_PREVIEW_STORAGE_KEY = 'cf_build_env_rows';
+
+  const blankRow = (): EnvVar => ({ var_name: '', value: '', is_secret: false });
+
+  const emptyTargetsStatus = (): TargetsStatus => ({
+    'build-production': { found: false, rows: 0 },
+    'build-preview': { found: false, rows: 0 },
+    'runtime-production': { found: false, rows: 0 },
+    'runtime-preview': { found: false, rows: 0 },
+  });
 
   // ── Extension context guard ────────────────────────────────────────────────
 
@@ -23,23 +47,106 @@
 
   // ── State ──────────────────────────────────────────────────────────────────
 
-  let rows: EnvVar[] = $state([{ var_name: '', value: '', is_secret: false }]);
+  let activeSection = $state<SectionTab>('build');
+  let buildEnv = $state<EnvKind>('production');
+  let runtimeEnv = $state<EnvKind>('production');
+  let lists: ListsState = $state({
+    'build-production': [blankRow()],
+    'build-preview': [blankRow()],
+    'runtime-production': [blankRow()],
+    'runtime-preview': [blankRow()],
+  });
   let selected: number[] = $state([]);
-  let connected: boolean = $state(false);
-  let cfRowCount: number = $state(0);
-  let cfStatusText: string = $state('Open Settings → Build');
+  let targetsStatus: TargetsStatus = $state(emptyTargetsStatus());
+  let hasCloudflareTab: boolean = $state(false);
   let syncing: boolean = $state(false);
+  let stopping: boolean = $state(false);
+  let remoteRunning = $state<RunState | null>(null);
   let confirmAction: 'sync' | 'clear' | null = $state(null);
   let feedback: Feedback = $state(null);
+  let runLog: string[] = $state([]);
+  let logOpen: boolean = $state(false);
+  let lastRunState: RunState | null = null;
 
   let triggerEl: HTMLElement | null = null;
   let dialogEl: HTMLDivElement | null = $state(null);
   let gridEl: HTMLDivElement | null = $state(null);
 
+  let scrollByTarget: Record<EnvTarget, number> = {
+    'build-production': 0,
+    'build-preview': 0,
+    'runtime-production': 0,
+    'runtime-preview': 0,
+  };
+  let restoringScroll = false;
+  let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+
   // ── Derived ────────────────────────────────────────────────────────────────
 
+  const activeEnv: EnvKind = $derived(activeSection === 'build' ? buildEnv : runtimeEnv);
+  const activeTarget: EnvTarget = $derived(
+    activeSection === 'build'
+      ? buildEnv === 'preview'
+        ? 'build-preview'
+        : 'build-production'
+      : runtimeEnv === 'preview'
+        ? 'runtime-preview'
+        : 'runtime-production',
+  );
+  const rows = $derived(lists[activeTarget]);
+
+  const targetShortLabel = $derived(activeEnv === 'preview' ? 'Previews Base' : 'Production');
+  const sectionLabel = $derived(activeSection === 'build' ? 'Build' : 'Runtime');
+  const targetFullLabel = $derived(
+    `${activeSection === 'build' ? 'build' : 'runtime'} ${targetShortLabel}`,
+  );
+
+  const activeStatus = $derived(targetsStatus[activeTarget]);
+  const connected = $derived(activeStatus.found);
+  const cfRowCount = $derived(activeStatus.rows);
+
+  const buildProdFound = $derived(targetsStatus['build-production'].found);
+  const buildPreviewFound = $derived(targetsStatus['build-preview'].found);
+  const buildFound = $derived(buildProdFound || buildPreviewFound);
+
+  const runtimeProdFound = $derived(targetsStatus['runtime-production'].found);
+  const runtimePreviewFound = $derived(targetsStatus['runtime-preview'].found);
+  const runtimeFound = $derived(runtimeProdFound || runtimePreviewFound);
+
+  const envProdFound = $derived(activeSection === 'build' ? buildProdFound : runtimeProdFound);
+  const envPreviewFound = $derived(
+    activeSection === 'build' ? buildPreviewFound : runtimePreviewFound,
+  );
+
+  const buildProdCount = $derived(toPayload(lists['build-production']).length);
+  const buildPreviewCount = $derived(toPayload(lists['build-preview']).length);
+  const buildTotalCount = $derived(buildProdCount + buildPreviewCount);
+
+  const runtimeProdCount = $derived(toPayload(lists['runtime-production']).length);
+  const runtimePreviewCount = $derived(toPayload(lists['runtime-preview']).length);
+  const runtimeTotalCount = $derived(runtimeProdCount + runtimePreviewCount);
+
+  const envProdCount = $derived(activeSection === 'build' ? buildProdCount : runtimeProdCount);
+  const envPreviewCount = $derived(
+    activeSection === 'build' ? buildPreviewCount : runtimePreviewCount,
+  );
+
+  const cfStatusText = $derived.by(() => {
+    if (connected) return `${sectionLabel} · ${targetShortLabel} · ${cfRowCount}`;
+    if (hasCloudflareTab) return `${sectionLabel} ${targetShortLabel} not on page`;
+    return 'Open Worker → Settings';
+  });
+
   const payload = $derived(toPayload(rows));
-  const issues = $derived(validateRows(rows));
+  const issues = $derived(validateRows(rows, activeTarget));
+  const nameCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const name = row.var_name.trim();
+      if (name !== '') counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
+  });
   const selectableIndices = $derived(
     rows
       .map((r, i) => ({ r, i }))
@@ -49,12 +156,36 @@
   const allSelected = $derived(
     selectableIndices.length > 0 && selected.length === selectableIndices.length,
   );
+  const busy = $derived(syncing || remoteRunning !== null);
   const firstIssue = $derived(issues[0] ?? null);
   const secretCount = $derived(payload.filter((r) => r.is_secret).length);
-  const canSync = $derived(connected && !syncing && issues.length === 0 && payload.length > 0);
+  const willClearViaSync = $derived(payload.length === 0 && cfRowCount > 0);
+  const canSync = $derived(
+    connected && !busy && issues.length === 0 && (payload.length > 0 || cfRowCount > 0),
+  );
   const isEmpty = $derived(
     rows.length === 1 && rows[0]!.var_name.trim() === '' && rows[0]!.value === '',
   );
+
+  // ── Run state helpers ──────────────────────────────────────────────────────
+
+  function toneForStatus(status: RunState['status']): 'ok' | 'error' | 'neutral' {
+    if (status === 'done') return 'ok';
+    if (status === 'error') return 'error';
+    return 'neutral';
+  }
+
+  function applyRunState(state: RunState | null, shouldPersist = true) {
+    if (!state) return;
+    lastRunState = state;
+    feedback = { text: state.message, tone: toneForStatus(state.status) };
+    runLog = state.log;
+    if (!syncing) {
+      remoteRunning = state.status === 'running' ? state : null;
+      if (state.status !== 'running') stopping = false;
+    }
+    if (shouldPersist) persist();
+  }
 
   // ── Ping loop ──────────────────────────────────────────────────────────────
 
@@ -62,8 +193,8 @@
 
   async function ping() {
     if (!hasExtensionRuntime) {
-      connected = false;
-      cfStatusText = 'Open Settings → Build';
+      hasCloudflareTab = false;
+      targetsStatus = emptyTargetsStatus();
       return;
     }
 
@@ -73,26 +204,32 @@
     try {
       const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
       if (!tab?.id) {
-        connected = false;
-        cfStatusText = 'Open Settings → Build';
+        hasCloudflareTab = false;
+        targetsStatus = emptyTargetsStatus();
         return;
       }
 
-      const response: CfResponse = await browser.tabs.sendMessage(tab.id, { type: 'cf-ping' });
+      const response: PingResponse = await browser.tabs.sendMessage(tab.id, { type: 'cf-ping' });
       if (pingController.signal.aborted) return;
 
-      connected = response.found;
-      if (response.found) {
-        cfRowCount = response.rows;
-        cfStatusText = `Cloudflare · ${cfRowCount} on page`;
-      } else {
-        cfStatusText = 'Go to Settings → Build';
+      hasCloudflareTab = true;
+      targetsStatus = response.targets;
+
+      if (response.runState) {
+        applyRunState(response.runState);
+      } else if (!syncing && remoteRunning !== null) {
+        remoteRunning = null;
+        stopping = false;
+        lastRunState = null;
+        feedback = { text: 'Cloudflare page was reloaded — check page state.', tone: 'neutral' };
+        persist();
       }
     } catch {
       if (pingController.signal.aborted) return;
-      connected = false;
       if (!syncing) {
-        cfStatusText = 'Open Settings → Build';
+        hasCloudflareTab = false;
+        remoteRunning = null;
+        targetsStatus = emptyTargetsStatus();
       }
     }
   }
@@ -100,7 +237,7 @@
   $effect(() => {
     void ping();
     if (!hasExtensionRuntime) return;
-    const id = setInterval(ping, 3000);
+    const id = setInterval(ping, remoteRunning ? 1000 : 3000);
     const onFocus = () => void ping();
     window.addEventListener('focus', onFocus);
     return () => {
@@ -120,9 +257,10 @@
         typeof message === 'object' &&
         'type' in message &&
         (message as { type: string }).type === 'cf-progress' &&
-        'message' in message
+        'runState' in message
       ) {
-        feedback = { text: String((message as { message: unknown }).message), tone: 'neutral' };
+        const incoming = (message as { runState: RunState | null }).runState;
+        applyRunState(incoming);
       }
     }
     browser.runtime.onMessage.addListener(onMessage);
@@ -133,8 +271,8 @@
 
   let storageReady = false;
 
-  function loadStoredRows(raw: unknown) {
-    if (!Array.isArray(raw) || raw.length === 0) return;
+  function sanitizeRows(raw: unknown): EnvVar[] {
+    if (!Array.isArray(raw)) return [blankRow()];
     const valid = raw.filter(
       (r): r is EnvVar =>
         r !== null &&
@@ -143,75 +281,358 @@
         typeof (r as EnvVar).value === 'string' &&
         typeof (r as EnvVar).is_secret === 'boolean',
     );
-    if (valid.length > 0) {
-      rows = [...valid, { var_name: '', value: '', is_secret: false }];
+    return valid.length > 0 ? [...valid, blankRow()] : [blankRow()];
+  }
+
+  function sanitizeRunState(raw: unknown): RunState | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const r = raw as Partial<RunState> & { target?: string };
+    const validTarget =
+      r.target === 'build-production' ||
+      r.target === 'build-preview' ||
+      r.target === 'runtime-production' ||
+      r.target === 'runtime-preview';
+    if (
+      (r.status === 'running' || r.status === 'done' || r.status === 'stopped' || r.status === 'error') &&
+      validTarget &&
+      typeof r.message === 'string' &&
+      Array.isArray(r.log)
+    ) {
+      return {
+        status: r.status,
+        target: r.target as EnvTarget,
+        message: r.message,
+        log: r.log.filter((line): line is string => typeof line === 'string'),
+      };
+    }
+    return null;
+  }
+
+  function applyStoredState(rawState: unknown, legacyRows?: unknown) {
+    if (rawState && typeof rawState === 'object') {
+      const parsed = rawState as {
+        activeSection?: unknown;
+        buildEnv?: unknown;
+        runtimeEnv?: unknown;
+        activeTarget?: unknown;
+        lists?: Partial<Record<EnvTarget | 'build' | 'runtime', unknown>>;
+        lastRunState?: unknown;
+        scrollByTarget?: Partial<Record<EnvTarget, unknown>>;
+      };
+
+      if (parsed.scrollByTarget && typeof parsed.scrollByTarget === 'object') {
+        const cleanPos = (v: unknown) =>
+          typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+        scrollByTarget = {
+          'build-production': cleanPos(parsed.scrollByTarget['build-production']),
+          'build-preview': cleanPos(parsed.scrollByTarget['build-preview']),
+          'runtime-production': cleanPos(parsed.scrollByTarget['runtime-production']),
+          'runtime-preview': cleanPos(parsed.scrollByTarget['runtime-preview']),
+        };
+      }
+
+      if (parsed.activeSection === 'build' || parsed.activeSection === 'runtime') {
+        activeSection = parsed.activeSection;
+      } else if (parsed.activeTarget === 'runtime' || parsed.activeTarget === 'runtime-production') {
+        activeSection = 'runtime';
+        runtimeEnv = 'production';
+      } else if (parsed.activeTarget === 'runtime-preview') {
+        activeSection = 'runtime';
+        runtimeEnv = 'preview';
+      }
+
+      if (parsed.buildEnv === 'production' || parsed.buildEnv === 'preview') {
+        buildEnv = parsed.buildEnv;
+      }
+      if (parsed.runtimeEnv === 'production' || parsed.runtimeEnv === 'preview') {
+        runtimeEnv = parsed.runtimeEnv;
+      }
+
+      const restoredRun = sanitizeRunState(parsed.lastRunState);
+      if (restoredRun && !feedback) {
+        applyRunState(restoredRun, false);
+      }
+
+      if (parsed.lists && typeof parsed.lists === 'object') {
+        lists = {
+          'build-production': sanitizeRows(
+            parsed.lists['build-production'] ?? parsed.lists.build,
+          ),
+          'build-preview': sanitizeRows(parsed.lists['build-preview']),
+          'runtime-production': sanitizeRows(
+            parsed.lists['runtime-production'] ?? parsed.lists.runtime,
+          ),
+          'runtime-preview': sanitizeRows(parsed.lists['runtime-preview']),
+        };
+        return;
+      }
+    }
+
+    if (Array.isArray(legacyRows) && legacyRows.length > 0) {
+      lists = {
+        'build-production': sanitizeRows(legacyRows),
+        'build-preview': [blankRow()],
+        'runtime-production': [blankRow()],
+        'runtime-preview': [blankRow()],
+      };
     }
   }
 
   $effect(() => {
     if (hasExtensionRuntime) {
-      browser.storage.local.get('rows').then((data) => {
-        storageReady = true;
-        loadStoredRows(data.rows);
-      });
+      browser.storage.local
+        .get([STORAGE_KEY, LEGACY_STORAGE_KEY])
+        .then((data) => {
+          storageReady = true;
+          applyStoredState(data[STORAGE_KEY], data[LEGACY_STORAGE_KEY]);
+          void restoreScroll(activeTarget);
+        })
+        .catch(() => {
+          storageReady = true;
+        });
     } else {
       storageReady = true;
       try {
         const params = new URLSearchParams(window.location.search);
         if (params.has('demo')) {
-          rows = [
-            { var_name: 'DATABASE_URL', value: 'postgres://worker:prod@db.example.internal/app', is_secret: true },
-            { var_name: 'STRIPE_SECRET_KEY', value: 'sk_live_51N9xExampleSecretKey', is_secret: true },
-            { var_name: 'VITE_API_URL', value: 'https://api.example.workers.dev', is_secret: false },
-            { var_name: 'PUBLIC_STAGE', value: 'production', is_secret: false },
-            { var_name: 'SENTRY_DSN', value: 'https://a1b2c3@o12345.ingest.sentry.io/99', is_secret: true },
-            { var_name: '', value: '', is_secret: false },
-          ];
+          lists = {
+            'build-production': [
+              { var_name: 'VITE_API_URL', value: 'https://api.example.workers.dev', is_secret: false },
+              { var_name: 'PUBLIC_STAGE', value: 'production', is_secret: false },
+              { var_name: 'SENTRY_AUTH_TOKEN', value: 'sntrys_demo_token_9876', is_secret: true },
+              blankRow(),
+            ],
+            'build-preview': [
+              { var_name: 'VITE_API_URL', value: 'https://preview.example.workers.dev', is_secret: false },
+              { var_name: 'PUBLIC_STAGE', value: 'preview', is_secret: false },
+              blankRow(),
+            ],
+            'runtime-production': [
+              { var_name: 'DATABASE_URL', value: 'postgres://worker:prod@db.example.internal/app', is_secret: true },
+              { var_name: 'BETTER_AUTH_SECRET', value: 'ba_live_51N9xExampleSecretKey', is_secret: true },
+              { var_name: 'RESEND_API', value: 're_demo_1234567890', is_secret: true },
+              { var_name: 'APP_ENV', value: 'production', is_secret: false },
+              blankRow(),
+            ],
+            'runtime-preview': [
+              { var_name: 'DATABASE_URL', value: 'postgres://worker:preview@db.staging.internal/app', is_secret: true },
+              { var_name: 'APP_ENV', value: 'preview', is_secret: false },
+              blankRow(),
+            ],
+          };
+          const demo = params.get('demo');
+          if (demo === 'build-preview') {
+            activeSection = 'build';
+            buildEnv = 'preview';
+          } else if (demo === 'runtime' || demo === 'production') {
+            activeSection = 'runtime';
+            runtimeEnv = 'production';
+          } else if (demo === 'preview') {
+            activeSection = 'runtime';
+            runtimeEnv = 'preview';
+          }
           return;
         }
-        const saved = localStorage.getItem('cf_build_env_rows');
-        if (saved) loadStoredRows(JSON.parse(saved));
+        const saved = localStorage.getItem(PREVIEW_STORAGE_KEY);
+        const legacy = localStorage.getItem(LEGACY_PREVIEW_STORAGE_KEY);
+        applyStoredState(
+          saved ? JSON.parse(saved) : null,
+          legacy ? JSON.parse(legacy) : undefined,
+        );
+        void restoreScroll(activeTarget);
       } catch {
         // Ignore preview storage failures
       }
     }
   });
 
+  $effect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushScroll();
+    };
+    window.addEventListener('pagehide', flushScroll);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushScroll);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (scrollTimer) clearTimeout(scrollTimer);
+    };
+  });
+
+  async function restoreScroll(target: EnvTarget) {
+    restoringScroll = true;
+    await tick();
+    if (gridEl && activeTarget === target) {
+      gridEl.scrollTop = scrollByTarget[target] ?? 0;
+    }
+    requestAnimationFrame(() => {
+      if (gridEl && activeTarget === target) {
+        gridEl.scrollTop = scrollByTarget[target] ?? 0;
+      }
+      restoringScroll = false;
+    });
+  }
+
+  function onGridScroll() {
+    if (!storageReady || restoringScroll || !gridEl) return;
+    scrollByTarget[activeTarget] = gridEl.scrollTop;
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
+      persist();
+    }, 120);
+  }
+
+  function flushScroll() {
+    if (!storageReady || restoringScroll || !gridEl) return;
+    scrollByTarget[activeTarget] = gridEl.scrollTop;
+    if (scrollTimer) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+    persist();
+  }
+
   function persist() {
     if (!storageReady) return;
-    const saved = rows.filter((r) => r.var_name.trim() !== '' || r.value !== '');
+    const compact = (list: EnvVar[]) =>
+      list.filter((r) => r.var_name.trim() !== '' || r.value !== '');
+    const payloadToSave = {
+      activeSection,
+      buildEnv,
+      runtimeEnv,
+      lists: {
+        'build-production': compact(lists['build-production']),
+        'build-preview': compact(lists['build-preview']),
+        'runtime-production': compact(lists['runtime-production']),
+        'runtime-preview': compact(lists['runtime-preview']),
+      },
+      lastRunState,
+      scrollByTarget: { ...scrollByTarget },
+    };
     if (hasExtensionRuntime) {
-      browser.storage.local.set({ rows: saved });
+      browser.storage.local.set({ [STORAGE_KEY]: payloadToSave }).catch(() => {
+        feedback = {
+          text: 'Could not save staged variables to browser storage (quota exceeded).',
+          tone: 'error',
+        };
+      });
     } else {
       try {
-        localStorage.setItem('cf_build_env_rows', JSON.stringify(saved));
+        localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(payloadToSave));
       } catch {
         // Ignore preview storage failures
       }
     }
   }
 
-  // ── Row management ─────────────────────────────────────────────────────────
+  async function dismissBanner() {
+    feedback = null;
+    runLog = [];
+    logOpen = false;
+    lastRunState = null;
+    persist();
+    if (hasExtensionRuntime) {
+      try {
+        const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+        if (tab?.id) {
+          await browser.tabs.sendMessage(tab.id, { type: 'cf-clear-status' });
+        }
+      } catch {
+        // Ignore if tab is unavailable
+      }
+    }
+  }
+
+  // ── Target & Row management ────────────────────────────────────────────────
+
+  function switchSection(section: SectionTab) {
+    if (activeSection === section || busy) return;
+    if (gridEl && !restoringScroll) {
+      scrollByTarget[activeTarget] = gridEl.scrollTop;
+    }
+    activeSection = section;
+    selected = [];
+    const nextEnv = section === 'build' ? buildEnv : runtimeEnv;
+    const nextTarget: EnvTarget =
+      section === 'build'
+        ? nextEnv === 'preview'
+          ? 'build-preview'
+          : 'build-production'
+        : nextEnv === 'preview'
+          ? 'runtime-preview'
+          : 'runtime-production';
+    persist();
+    void restoreScroll(nextTarget);
+  }
+
+  function switchEnv(env: EnvKind) {
+    if (activeEnv === env || busy) return;
+    if (gridEl && !restoringScroll) {
+      scrollByTarget[activeTarget] = gridEl.scrollTop;
+    }
+    if (activeSection === 'build') buildEnv = env;
+    else runtimeEnv = env;
+    selected = [];
+    const nextTarget: EnvTarget =
+      activeSection === 'build'
+        ? env === 'preview'
+          ? 'build-preview'
+          : 'build-production'
+        : env === 'preview'
+          ? 'runtime-preview'
+          : 'runtime-production';
+    persist();
+    void restoreScroll(nextTarget);
+  }
+
+  function onTablistKeydown(event: KeyboardEvent, onSelect: (dir: 'prev' | 'next' | 'first' | 'last') => void) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      onSelect('prev');
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      onSelect('next');
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      onSelect('first');
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      onSelect('last');
+    }
+  }
+
+  function setActiveRows(next: EnvVar[]) {
+    lists[activeTarget] = next;
+  }
 
   function ensureDraft() {
-    const last = rows[rows.length - 1];
+    const current = lists[activeTarget];
+    const last = current[current.length - 1];
     if (!last || last.var_name !== '' || last.value !== '') {
-      rows = [...rows, { var_name: '', value: '', is_secret: false }];
+      setActiveRows([...current, blankRow()]);
     }
   }
 
   function onCellInput(index: number) {
-    feedback = null;
+    if (busy) return;
     if (index === rows.length - 1) ensureDraft();
     persist();
   }
 
+  function onRuntimeValueKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      (event.currentTarget as HTMLTextAreaElement).blur();
+    }
+  }
+
   function removeRow(index: number) {
-    feedback = null;
+    if (busy) return;
     if (rows.length === 1) {
-      rows = [{ var_name: '', value: '', is_secret: false }];
+      setActiveRows([blankRow()]);
     } else {
-      rows = rows.filter((_, i) => i !== index);
+      setActiveRows(rows.filter((_, i) => i !== index));
       ensureDraft();
     }
     selected = selected.filter((i) => i !== index).map((i) => (i > index ? i - 1 : i));
@@ -219,28 +640,32 @@
   }
 
   function selectRow(index: number) {
+    if (busy) return;
     selected = selected.includes(index)
       ? selected.filter((i) => i !== index)
       : [...selected, index];
   }
 
   function toggleAll() {
+    if (busy) return;
     selected = allSelected ? [] : [...selectableIndices];
   }
 
   function deleteSelected() {
-    feedback = null;
+    if (busy) return;
     const keep = new Set(selected);
-    const next = rows.filter((_, i) => !keep.has(i));
-    rows = next;
+    setActiveRows(rows.filter((_, i) => !keep.has(i)));
     ensureDraft();
     selected = [];
     persist();
   }
 
   function toggleSecret(indices: number[]) {
+    if (busy) return;
     const allSecret = indices.every((i) => rows[i]?.is_secret);
-    rows = rows.map((row, i) => (indices.includes(i) ? { ...row, is_secret: !allSecret } : row));
+    setActiveRows(
+      rows.map((row, i) => (indices.includes(i) ? { ...row, is_secret: !allSecret } : row)),
+    );
     persist();
   }
 
@@ -248,20 +673,24 @@
     if (replaceIndex !== undefined) {
       const before = rows.slice(0, replaceIndex);
       const after = rows.slice(replaceIndex + 1);
-      rows = mergeEnv([...before, ...after], parsed);
+      setActiveRows(mergeEnv([...before, ...after], parsed));
     } else {
-      rows = mergeEnv(rows, parsed);
+      setActiveRows(mergeEnv(rows, parsed));
     }
     ensureDraft();
     selected = [];
-    persist();
+    runLog = [];
+    logOpen = false;
+    lastRunState = null;
     feedback = {
-      text: `Staged ${parsed.length} ${parsed.length === 1 ? 'variable' : 'variables'} from paste.`,
+      text: `Staged ${parsed.length} ${parsed.length === 1 ? 'variable' : 'variables'} in ${targetShortLabel}.`,
       tone: 'ok',
     };
+    persist();
   }
 
   function handlePaste(event: ClipboardEvent, index: number) {
+    if (busy) return;
     const text = event.clipboardData?.getData('text') ?? '';
     const parsed = parsePaste(text);
     if (!parsed) return;
@@ -270,7 +699,9 @@
   }
 
   function handleGridPaste(event: ClipboardEvent) {
-    if ((event.target as HTMLElement)?.tagName === 'INPUT') return;
+    if (busy) return;
+    const tag = (event.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
     const text = event.clipboardData?.getData('text') ?? '';
     const parsed = parsePaste(text);
     if (!parsed) return;
@@ -279,6 +710,7 @@
   }
 
   async function pasteFromClipboard() {
+    if (busy) return;
     try {
       const text = await navigator.clipboard.readText();
       const parsed = parsePaste(text);
@@ -304,10 +736,17 @@
   // ── Keyboard shortcuts ─────────────────────────────────────────────────────
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape' && confirmAction) {
-      event.preventDefault();
-      cancelConfirm();
-      return;
+    if (event.key === 'Escape') {
+      if (confirmAction) {
+        event.preventDefault();
+        cancelConfirm();
+        return;
+      }
+      if (busy && !stopping) {
+        event.preventDefault();
+        void stopProcess();
+        return;
+      }
     }
 
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
@@ -333,12 +772,6 @@
   }
 
   function trapFocus(event: KeyboardEvent) {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      void confirm();
-      return;
-    }
-
     if (event.key !== 'Tab') return;
     const dialog = event.currentTarget as HTMLElement;
     const focusable = [
@@ -367,12 +800,43 @@
     }
   });
 
+  async function stopProcess() {
+    if (!busy || stopping) return;
+    stopping = true;
+    feedback = { text: 'Stopping…', tone: 'neutral' };
+
+    try {
+      if (!hasExtensionRuntime) return;
+      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id) return;
+
+      const response: StopResponse = await browser.tabs.sendMessage(tab.id, { type: 'cf-stop' });
+      if (!response.stopped && !syncing) {
+        remoteRunning = null;
+        stopping = false;
+        void ping();
+      } else if (!syncing) {
+        setTimeout(() => void ping(), 200);
+      }
+    } catch {
+      if (!syncing) {
+        remoteRunning = null;
+        stopping = false;
+      }
+    }
+  }
+
   async function confirm() {
-    if (!confirmAction || syncing) return;
+    if (!confirmAction || busy) return;
     const action = confirmAction;
+    const target = activeTarget;
+    const label = targetFullLabel;
+    const isSyncClear = action === 'sync' && payload.length === 0;
     confirmAction = null;
     syncing = true;
-    feedback = { text: 'Syncing with Cloudflare…', tone: 'neutral' };
+    stopping = false;
+    runLog = [];
+    feedback = { text: `Syncing ${label} variables with Cloudflare…`, tone: 'neutral' };
 
     try {
       if (!hasExtensionRuntime) throw new Error('Open inside the extension on dash.cloudflare.com.');
@@ -380,38 +844,51 @@
       if (!tab?.id) throw new Error('No active Cloudflare tab found.');
 
       const request =
-        action === 'clear'
-          ? { type: 'cf-clear' as const, vars: [] as EnvVar[] }
-          : { type: 'cf-sync' as const, vars: payload };
+        action === 'clear' || isSyncClear
+          ? { type: 'cf-clear' as const, target }
+          : { type: 'cf-sync' as const, target, vars: payload };
 
-      const response: CfResponse = await browser.tabs.sendMessage(tab.id, request);
+      const response: ActionResponse = await browser.tabs.sendMessage(tab.id, request);
 
-      if (!response.ok) {
-        feedback = { text: response.error ?? 'Something went wrong. Try again.', tone: 'error' };
+      if (response.log.length > 0) {
+        runLog = response.log;
+      }
+
+      if (response.stopped) {
+        const msg = response.error ?? `Stopped ${label} sync — ${response.rows} on page.`;
+        applyRunState({ status: 'stopped', target, message: msg, log: response.log });
+        targetsStatus = {
+          ...targetsStatus,
+          [target]: { found: response.found, rows: response.rows },
+        };
+      } else if (!response.ok) {
+        const msg = response.error ?? 'Something went wrong. Try again.';
+        applyRunState({ status: 'error', target, message: msg, log: response.log });
       } else if (response.warning) {
-        feedback = { text: response.warning, tone: 'error' };
+        applyRunState({ status: 'error', target, message: response.warning, log: response.log });
       } else {
         const n = payload.length;
-        feedback = {
-          text:
-            action === 'clear'
-              ? 'Cleared — remember to save in Cloudflare.'
-              : `Filled ${n} ${n === 1 ? 'variable' : 'variables'} — review and save in Cloudflare.`,
-          tone: 'ok',
+        const saveReminder =
+          activeSection === 'build'
+            ? 'review and save in Cloudflare.'
+            : 'review changes in Cloudflare.';
+        const msg =
+          action === 'clear' || isSyncClear
+            ? `Cleared ${label} variables — ${saveReminder}`
+            : `Synced ${n} ${label} ${n === 1 ? 'variable' : 'variables'} — ${saveReminder}`;
+        applyRunState({ status: 'done', target, message: msg, log: response.log });
+        targetsStatus = {
+          ...targetsStatus,
+          [target]: { found: response.found, rows: response.rows },
         };
-        if (action === 'clear') {
-          rows = [{ var_name: '', value: '', is_secret: false }];
-          selected = [];
-          persist();
-        }
-        cfRowCount = response.rows;
-        cfStatusText = `Cloudflare · ${cfRowCount} on page`;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Operation failed.';
-      feedback = { text: msg, tone: 'error' };
+      applyRunState({ status: 'error', target, message: msg, log: runLog });
     } finally {
       syncing = false;
+      stopping = false;
+      remoteRunning = null;
       setTimeout(() => triggerEl?.focus(), 0);
     }
   }
@@ -427,7 +904,7 @@
         <rect x="2" y="10" width="9" height="5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
         <circle cx="14.5" cy="12.5" r="1.5" fill="currentColor" />
       </svg>
-      <h1>Build env</h1>
+      <h1>Workers env</h1>
     </div>
 
     <div class="bar-right">
@@ -436,23 +913,121 @@
         <span class="status-text">{cfStatusText}</span>
       </div>
 
-      <button class="btn secondary sm" type="button" onclick={pasteFromClipboard}>
+      <button class="btn secondary sm" type="button" disabled={busy} onclick={pasteFromClipboard}>
         Paste .env
       </button>
     </div>
   </header>
 
+  <nav class="tabs" aria-label="Variable scope">
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <div
+      class="tab-list"
+      role="tablist"
+      aria-label="Cloudflare variable sections"
+      onkeydown={(e) =>
+        onTablistKeydown(e, (dir) => {
+          const next = dir === 'first' ? 'build' : dir === 'last' ? 'runtime' : activeSection === 'build' ? 'runtime' : 'build';
+          switchSection(next);
+          document.getElementById(next === 'build' ? 'tab-build' : 'tab-runtime')?.focus();
+        })}
+    >
+      <button
+        type="button"
+        role="tab"
+        id="tab-build"
+        class="tab"
+        class:is-active={activeSection === 'build'}
+        aria-selected={activeSection === 'build'}
+        tabindex={activeSection === 'build' ? 0 : -1}
+        aria-controls="panel-vars"
+        onclick={() => switchSection('build')}
+      >
+        {#if buildFound}
+          <span class="tab-dot" aria-hidden="true"></span>
+        {/if}
+        <span>Build</span>
+        <span class="tab-count">{buildTotalCount}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-runtime"
+        class="tab"
+        class:is-active={activeSection === 'runtime'}
+        aria-selected={activeSection === 'runtime'}
+        tabindex={activeSection === 'runtime' ? 0 : -1}
+        aria-controls="panel-vars"
+        onclick={() => switchSection('runtime')}
+      >
+        {#if runtimeFound}
+          <span class="tab-dot" aria-hidden="true"></span>
+        {/if}
+        <span>Runtime</span>
+        <span class="tab-count">{runtimeTotalCount}</span>
+      </button>
+    </div>
+
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <div
+      class="env-switch"
+      role="tablist"
+      aria-label={`${sectionLabel} environment`}
+      onkeydown={(e) =>
+        onTablistKeydown(e, (dir) => {
+          const next = dir === 'first' ? 'production' : dir === 'last' ? 'preview' : activeEnv === 'production' ? 'preview' : 'production';
+          switchEnv(next);
+          document.getElementById(next === 'production' ? 'tab-env-prod' : 'tab-env-preview')?.focus();
+        })}
+    >
+      <button
+        type="button"
+        role="tab"
+        id="tab-env-prod"
+        class="env-pill"
+        class:is-active={activeEnv === 'production'}
+        aria-selected={activeEnv === 'production'}
+        tabindex={activeEnv === 'production' ? 0 : -1}
+        onclick={() => switchEnv('production')}
+      >
+        {#if envProdFound}
+          <span class="tab-dot" aria-hidden="true"></span>
+        {/if}
+        <span>Production</span>
+        <span class="tab-count">{envProdCount}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-env-preview"
+        class="env-pill"
+        class:is-active={activeEnv === 'preview'}
+        aria-selected={activeEnv === 'preview'}
+        tabindex={activeEnv === 'preview' ? 0 : -1}
+        onclick={() => switchEnv('preview')}
+      >
+        {#if envPreviewFound}
+          <span class="tab-dot" aria-hidden="true"></span>
+        {/if}
+        <span>Previews Base</span>
+        <span class="tab-count">{envPreviewCount}</span>
+      </button>
+    </div>
+  </nav>
+
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
+    id="panel-vars"
     class="grid"
     bind:this={gridEl}
-    aria-label="Environment variables ledger"
-    role="region"
+    aria-labelledby={activeSection === 'build' ? 'tab-build' : 'tab-runtime'}
+    role="tabpanel"
     tabindex="0"
+    onscroll={onGridScroll}
     onpaste={handleGridPaste}
   >
-    <table aria-label="Build variables">
+    <table aria-label={`${targetFullLabel} environment variables`}>
       <thead>
         <tr>
           <th scope="col" class="col-check">
@@ -461,7 +1036,7 @@
               checked={allSelected}
               indeterminate={selected.length > 0 && !allSelected}
               onchange={toggleAll}
-              disabled={selectableIndices.length === 0}
+              disabled={busy || selectableIndices.length === 0}
               aria-label={allSelected ? 'Deselect all rows' : 'Select all rows'}
             />
           </th>
@@ -472,11 +1047,10 @@
         </tr>
       </thead>
       <tbody>
-        {#each rows as row, index (index)}
+        {#each rows as row, index (`${activeTarget}-${index}`)}
           {@const trimmed = row.var_name.trim()}
           {@const invalid = trimmed !== '' && !NAME_RE.test(trimmed)}
-          {@const duplicate =
-            trimmed !== '' && rows.some((other, i) => i !== index && other.var_name.trim() === trimmed)}
+          {@const duplicate = trimmed !== '' && (nameCounts.get(trimmed) ?? 0) > 1}
           {@const missingName = trimmed === '' && row.value !== ''}
           {@const badRow = invalid || duplicate || missingName}
           {@const isDraft = index === rows.length - 1 && trimmed === '' && row.value === ''}
@@ -498,6 +1072,7 @@
                 <input
                   type="checkbox"
                   checked={selected.includes(index)}
+                  disabled={busy}
                   onclick={(e) => e.stopPropagation()}
                   onchange={() => selectRow(index)}
                   aria-label={`Select ${trimmed || `row ${index + 1}`}`}
@@ -508,7 +1083,9 @@
               <input
                 class="cell cell-name"
                 class:bad={invalid || duplicate || missingName}
+                dir="ltr"
                 bind:value={row.var_name}
+                disabled={busy}
                 oninput={() => onCellInput(index)}
                 onpaste={(event) => handlePaste(event, index)}
                 placeholder={isDraft ? 'Add variable or paste .env…' : 'NAME'}
@@ -531,18 +1108,37 @@
               {/if}
             </td>
             <td class="col-value">
-              <input
-                class="cell cell-value"
-                class:masked={row.is_secret}
-                bind:value={row.value}
-                oninput={() => onCellInput(index)}
-                onpaste={(event) => handlePaste(event, index)}
-                placeholder={isDraft ? 'Value' : 'Empty'}
-                aria-label={`Value, row ${index + 1}`}
-                autocomplete="off"
-                spellcheck="false"
-                maxlength={100000}
-              />
+              {#if activeSection === 'runtime'}
+                <textarea
+                  class="cell cell-value cell-textarea"
+                  class:masked={row.is_secret}
+                  rows="1"
+                  bind:value={row.value}
+                  disabled={busy}
+                  oninput={() => onCellInput(index)}
+                  onkeydown={onRuntimeValueKeydown}
+                  onpaste={(event) => handlePaste(event, index)}
+                  placeholder={isDraft ? 'Value' : 'Empty'}
+                  aria-label={`Value, row ${index + 1}`}
+                  autocomplete="off"
+                  spellcheck="false"
+                  maxlength={100000}
+                ></textarea>
+              {:else}
+                <input
+                  class="cell cell-value"
+                  class:masked={row.is_secret}
+                  bind:value={row.value}
+                  disabled={busy}
+                  oninput={() => onCellInput(index)}
+                  onpaste={(event) => handlePaste(event, index)}
+                  placeholder={isDraft ? 'Value' : 'Empty'}
+                  aria-label={`Value, row ${index + 1}`}
+                  autocomplete="off"
+                  spellcheck="false"
+                  maxlength={100000}
+                />
+              {/if}
             </td>
             <td class="col-type">
               {#if !isDraft}
@@ -550,6 +1146,7 @@
                   type="button"
                   class="type-chip"
                   class:is-secret={row.is_secret}
+                  disabled={busy}
                   onclick={() => toggleSecret([index])}
                   aria-pressed={row.is_secret}
                   aria-label={`${trimmed || `Row ${index + 1}`}: ${row.is_secret ? 'Secret, click to set as Variable' : 'Variable, click to set as Secret'}`}
@@ -571,6 +1168,7 @@
                 <button
                   class="remove"
                   type="button"
+                  disabled={busy}
                   onclick={() => removeRow(index)}
                   aria-label={`Remove ${trimmed || `row ${index + 1}`}`}
                   title="Remove row"
@@ -586,9 +1184,15 @@
 
     {#if isEmpty}
       <div class="empty-hint">
-        <p>Paste a <code>.env</code> file or spreadsheet columns anywhere, or type a variable above.</p>
+        <p>
+          Paste a <code>.env</code> file or spreadsheet columns anywhere to stage
+          {targetFullLabel} variables, or type above.
+        </p>
         <p class="empty-sub">
           Public prefixes (<code>VITE_</code>, <code>NEXT_PUBLIC_</code>, <code>PUBLIC_</code>) default to Variable; all others default to Secret.
+          {#if connected && cfRowCount > 0}
+            Leave empty and click <strong>Sync · Remove all</strong> to clear Cloudflare.
+          {/if}
         </p>
       </div>
     {/if}
@@ -601,28 +1205,69 @@
       </span>
     </div>
   {:else if feedback}
-    <div
-      class="banner"
-      class:is-ok={feedback.tone === 'ok'}
-      class:is-error={feedback.tone === 'error'}
-      aria-live="polite"
-    >
-      <span class="banner-text">{feedback.text}</span>
-      {#if !syncing}
-        <button
-          type="button"
-          class="banner-dismiss"
-          onclick={() => (feedback = null)}
-          aria-label="Dismiss notice"
-        >
-          ×
-        </button>
+    <div class="banner-wrap">
+      <div
+        class="banner"
+        class:is-ok={feedback.tone === 'ok'}
+        class:is-error={feedback.tone === 'error'}
+        aria-live="polite"
+      >
+        <span class="banner-text">{feedback.text}</span>
+        <div class="banner-actions">
+          {#if runLog.length > 0}
+            <button
+              type="button"
+              class="banner-log-toggle"
+              onclick={() => (logOpen = !logOpen)}
+              aria-expanded={logOpen}
+            >
+              {logOpen ? 'Hide log' : `Log (${runLog.length})`}
+            </button>
+          {/if}
+          {#if !busy}
+            <button
+              type="button"
+              class="banner-dismiss"
+              onclick={dismissBanner}
+              aria-label="Dismiss notice"
+            >
+              ×
+            </button>
+          {/if}
+        </div>
+      </div>
+      {#if logOpen && runLog.length > 0}
+        <ol class="log-drawer" aria-label="Progress report">
+          {#each runLog as entry, idx (idx)}
+            <li>{entry}</li>
+          {/each}
+        </ol>
       {/if}
     </div>
   {/if}
 
   <footer class="footer">
-    {#if selected.length > 0}
+    {#if busy}
+      <div class="footer-left">
+        <p class="summary" aria-live="polite" aria-atomic="true">
+          {stopping ? 'Stopping process…' : 'Running on Cloudflare…'}
+        </p>
+      </div>
+
+      <div class="footer-right">
+        <button
+          id="stop-btn"
+          class="btn danger"
+          type="button"
+          disabled={stopping}
+          onclick={stopProcess}
+          aria-label="Stop ongoing Cloudflare sync process (Escape)"
+          title="Stop ongoing process (Escape)"
+        >
+          {stopping ? 'Stopping…' : 'Stop'}
+        </button>
+      </div>
+    {:else if selected.length > 0}
       <div class="footer-left">
         <span class="summary"><strong>{selected.length}</strong> selected</span>
         <button class="btn ghost sm" type="button" onclick={() => (selected = [])}>
@@ -634,7 +1279,7 @@
         <button
           class="btn secondary"
           type="button"
-          disabled={syncing}
+          disabled={busy}
           onclick={() => toggleSecret(selected)}
         >
           {selected.some((i) => rows[i]?.is_secret) ? 'Set variable' : 'Set secret'}
@@ -642,7 +1287,7 @@
         <button
           class="btn danger-text"
           type="button"
-          disabled={syncing}
+          disabled={busy}
           onclick={deleteSelected}
           aria-label={`Delete ${selected.length} selected row${selected.length === 1 ? '' : 's'}`}
         >
@@ -664,29 +1309,52 @@
           id="clear-btn"
           class="btn danger-text"
           type="button"
-          disabled={!connected || syncing}
+          disabled={!connected || busy}
           onclick={() => openConfirm('clear')}
-          aria-label="Clear all variables from Cloudflare"
-          title={!connected ? 'Open Cloudflare Workers → Settings → Build first' : 'Delete all build variables from Cloudflare'}
+          aria-label={`Clear all ${targetFullLabel} variables from Cloudflare`}
+          title={!connected
+            ? `Open Cloudflare Workers → Settings (${targetShortLabel}) first`
+            : `Delete all ${targetFullLabel} variables from Cloudflare`}
         >
           Clear Cloudflare
         </button>
         <button
           id="sync-btn"
-          class="btn primary"
+          class="btn"
+          class:primary={!willClearViaSync}
+          class:danger={willClearViaSync}
           type="button"
           disabled={!canSync}
           onclick={() => openConfirm('sync')}
-          aria-label={issues.length > 0 ? firstIssue ?? 'Fix errors before syncing' : `Sync ${payload.length} variable${payload.length === 1 ? '' : 's'} to Cloudflare (Ctrl+Enter)`}
-          title={!connected ? 'Open Cloudflare Workers → Settings → Build first' : issues.length > 0 ? (firstIssue ?? 'Fix errors first') : payload.length === 0 ? 'Add at least one variable' : 'Sync to Cloudflare (Ctrl+Enter)'}
+          aria-label={issues.length > 0
+            ? firstIssue ?? 'Fix errors before syncing'
+            : willClearViaSync
+              ? `Remove all ${cfRowCount} ${targetFullLabel} variables from Cloudflare (Ctrl+Enter)`
+              : `Sync ${payload.length} ${targetFullLabel} variable${payload.length === 1 ? '' : 's'} to Cloudflare (Ctrl+Enter)`}
+          title={!connected
+            ? `Open Cloudflare Workers → Settings (${targetShortLabel}) first`
+            : issues.length > 0
+              ? (firstIssue ?? 'Fix errors first')
+              : willClearViaSync
+                ? `Remove all ${cfRowCount} ${targetFullLabel} variables from Cloudflare (Ctrl+Enter)`
+                : payload.length === 0
+                  ? 'Add variables or clear existing ones on Cloudflare'
+                  : `Sync to Cloudflare (Ctrl+Enter)`}
         >
-          {syncing ? 'Syncing…' : payload.length > 0 ? `Sync ${payload.length}` : 'Sync'}
+          {#if payload.length > 0}
+            Sync {payload.length}
+          {:else if cfRowCount > 0}
+            Sync · Remove all
+          {:else}
+            Sync
+          {/if}
         </button>
       </div>
     {/if}
   </footer>
 
   {#if confirmAction}
+    {@const removingAll = confirmAction === 'clear' || willClearViaSync}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="overlay"
@@ -703,23 +1371,39 @@
     >
       <div class="dialog">
         <h2 id="confirm-title">
-          {confirmAction === 'clear' ? 'Clear all Cloudflare variables?' : `Sync ${payload.length} ${payload.length === 1 ? 'variable' : 'variables'}?`}
+          {#if confirmAction === 'clear'}
+            Clear all {targetFullLabel} variables?
+          {:else if willClearViaSync}
+            Remove all {cfRowCount} {targetFullLabel} {cfRowCount === 1 ? 'variable' : 'variables'}?
+          {:else}
+            Sync {payload.length} {targetFullLabel} {payload.length === 1 ? 'variable' : 'variables'}?
+          {/if}
         </h2>
         <p id="confirm-desc">
           {#if confirmAction === 'clear'}
-            This deletes every build variable and secret from Cloudflare. Remember to click Save in the dashboard afterward.
+            This deletes every {targetFullLabel} variable and secret from Cloudflare while keeping your staged list here.
+            {activeSection === 'build' ? 'Remember to click Save in the dashboard afterward.' : 'Review or deploy changes in Cloudflare if prompted.'}
+          {:else if willClearViaSync}
+            Your staged {targetFullLabel} list is empty. Syncing will delete all {cfRowCount} existing {targetFullLabel} variables and secrets from Cloudflare.
           {:else}
-            This replaces existing build variables on Cloudflare with your {payload.length} staged {payload.length === 1 ? 'variable' : 'variables'}. Remember to click Save in the dashboard afterward.
+            This replaces existing {targetFullLabel} variables on Cloudflare with your {payload.length} staged {payload.length === 1 ? 'variable' : 'variables'}.
+            {activeSection === 'build' ? 'Remember to click Save in the dashboard afterward.' : 'Review or deploy changes in Cloudflare if prompted.'}
           {/if}
         </p>
         <div class="dialog-actions">
           <button class="btn secondary" type="button" onclick={cancelConfirm}>Cancel</button>
           <button
-            class="btn {confirmAction === 'clear' ? 'danger' : 'primary'}"
+            class="btn {removingAll ? 'danger' : 'primary'}"
             type="button"
             onclick={confirm}
           >
-            {confirmAction === 'clear' ? 'Clear all' : 'Sync to Cloudflare'}
+            {#if confirmAction === 'clear'}
+              Clear all
+            {:else if willClearViaSync}
+              Remove all
+            {:else}
+              Sync to Cloudflare
+            {/if}
           </button>
         </div>
       </div>

@@ -68,10 +68,28 @@ test('rejects bad names and duplicates but ignores untouched draft rows', () => 
   );
 });
 
-test('rejects line breaks, which Cloudflare build fields cannot hold', () => {
+test('rejects line breaks for build, but allows them for runtime', () => {
   assert.deepEqual(
-    validateRows([{ var_name: 'CERT', value: 'line one\nline two', is_secret: true }]),
+    validateRows([{ var_name: 'CERT', value: 'line one\nline two', is_secret: true }], 'build-production'),
     ['“CERT” has a line break. Cloudflare\'s build variable field is single-line.'],
+  );
+  assert.deepEqual(
+    validateRows([{ var_name: 'CERT', value: 'line one\nline two', is_secret: true }], 'build-preview'),
+    ['“CERT” has a line break. Cloudflare\'s build variable field is single-line.'],
+  );
+  assert.deepEqual(
+    validateRows(
+      [{ var_name: 'CERT', value: 'line one\nline two', is_secret: true }],
+      'runtime-production',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    validateRows(
+      [{ var_name: 'CERT', value: 'line one\nline two', is_secret: true }],
+      'runtime-preview',
+    ),
+    [],
   );
 });
 
@@ -102,7 +120,28 @@ test('columns copied from a spreadsheet keep their type cell', () => {
 test('an ordinary value is left to the browser to paste', () => {
   assert.equal(parsePaste('dGVzdA=='), null);
   assert.equal(parsePaste('sk_live_abc'), null);
+  assert.equal(parsePaste('a=b'), null);
+  assert.equal(parsePaste('API_KEY=1\nplain text line'), null);
   assert.equal(parsePaste('   '), null);
+});
+
+test('a .env with multiline double-quoted values is parsed on paste', () => {
+  const rows = parsePaste('API_KEY=123\nPRIVATE_KEY="line one\nline two"\n');
+  assert.deepEqual(rows, [
+    { var_name: 'API_KEY', value: '123', is_secret: true },
+    { var_name: 'PRIVATE_KEY', value: 'line one\nline two', is_secret: true },
+  ]);
+});
+
+test('handles Unicode, emoji, and carriage returns cleanly', () => {
+  assert.deepEqual(
+    validateRows([{ var_name: 'GREETING', value: 'مرحبا 👋\rline', is_secret: false }], 'build-production'),
+    ['“GREETING” has a line break. Cloudflare\'s build variable field is single-line.'],
+  );
+  assert.deepEqual(
+    validateRows([{ var_name: 'GREETING', value: 'مرحبا 👋\n日本語', is_secret: false }], 'runtime-production'),
+    [],
+  );
 });
 
 test('payload trims names and drops empty drafts', () => {

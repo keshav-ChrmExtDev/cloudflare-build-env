@@ -1,6 +1,6 @@
 {
   "name": "cloudflare-build-env",
-  "description": "Manage Cloudflare Workers build variables and secrets from a pasted .env file.",
+  "description": "Manage Cloudflare Workers build and runtime variables and secrets from a pasted .env file.",
   "private": true,
   "version": "0.1.0",
   "type": "module",

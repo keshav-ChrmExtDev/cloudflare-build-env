@@ -1,8 +1,55 @@
+export type EnvTarget =
+  | 'build-production'
+  | 'build-preview'
+  | 'runtime-production'
+  | 'runtime-preview';
+
 export interface EnvVar {
   var_name: string;
   value: string;
   is_secret: boolean;
 }
+
+export type TargetStatus = {
+  found: boolean;
+  rows: number;
+};
+
+export type RunState = {
+  status: 'running' | 'done' | 'stopped' | 'error';
+  target: EnvTarget;
+  message: string;
+  log: string[];
+};
+
+export type PingResponse = {
+  ok: true;
+  targets: Record<EnvTarget, TargetStatus>;
+  runState: RunState | null;
+};
+
+export type ActionResponse = {
+  ok: boolean;
+  stopped?: boolean;
+  target: EnvTarget;
+  found: boolean;
+  rows: number;
+  log: string[];
+  error?: string;
+  warning?: string;
+};
+
+export type StopResponse = {
+  ok: true;
+  stopped: boolean;
+};
+
+export type ContentRequest =
+  | { type: 'cf-ping' }
+  | { type: 'cf-stop' }
+  | { type: 'cf-clear-status' }
+  | { type: 'cf-clear'; target?: EnvTarget }
+  | { type: 'cf-sync'; target?: EnvTarget; vars: EnvVar[] };
 
 export const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -81,9 +128,8 @@ export function mergeEnv(current: EnvVar[], incoming: EnvVar[]): EnvVar[] {
  * ordinary value so the browser pastes it into the cell as usual.
  */
 export function parsePaste(input: string): EnvVar[] | null {
-  const lines = input
-    .replace(/^\uFEFF/, '')
-    .replace(/\r\n?/g, '\n')
+  const normalized = input.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const lines = normalized
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '' && !line.startsWith('#'));
@@ -91,27 +137,33 @@ export function parsePaste(input: string): EnvVar[] | null {
   if (lines.length === 0) return null;
 
   if (lines.some((line) => line.includes('\t'))) {
-    return lines.map((line) => {
-      const [name = '', value = '', type = ''] = line.split('\t');
-      const varName = name.trim();
-      const kind = type.trim();
-      return {
-        var_name: varName,
-        value: unquote(value.trim()),
-        is_secret: kind ? SECRET_CELL_RE.test(kind) : defaultSecret(varName),
-      };
-    });
+    const rows = lines
+      .map((line) => {
+        const [name = '', value = '', type = ''] = line.split('\t');
+        const varName = name.trim();
+        const kind = type.trim();
+        return {
+          var_name: varName,
+          value: unquote(value.trim()),
+          is_secret: kind ? SECRET_CELL_RE.test(kind) : defaultSecret(varName),
+        };
+      })
+      .filter((row) => row.var_name !== '' || row.value !== '');
+    return rows.length > 0 ? rows : null;
   }
 
-  if (!lines.every((line) => PAIR_RE.test(line))) return null;
+  if (!PAIR_RE.test(lines[0]!)) return null;
+
+  const { vars, skipped } = parseEnv(normalized);
+  if (skipped > 0 || vars.length === 0) return null;
 
   // A lone value such as "dGVzdA==" or "a=b" is not a .env line; two or more KEY=value lines are.
   const soleName = PAIR_RE.exec(lines[0]!)?.[1] ?? '';
-  if (lines.length === 1 && soleName !== soleName.toUpperCase() && !soleName.includes('_')) {
+  if (lines.length === 1 && vars.length === 1 && soleName !== soleName.toUpperCase() && !soleName.includes('_')) {
     return null;
   }
 
-  return parseEnv(lines.join('\n')).vars;
+  return vars;
 }
 
 function unquote(value: string): string {
@@ -119,7 +171,8 @@ function unquote(value: string): string {
   return quoted ? quoted[2]! : value;
 }
 
-export function validateRows(rows: EnvVar[]): string[] {
+export function validateRows(rows: EnvVar[], target: EnvTarget = 'build-production'): string[] {
+  const isBuild = target === 'build-production' || target === 'build-preview';
   const errors: string[] = [];
   const counts = new Map<string, number>();
 
@@ -135,7 +188,7 @@ export function validateRows(rows: EnvVar[]): string[] {
     if (!NAME_RE.test(name)) {
       errors.push(`“${name}” is not a valid variable name.`);
     }
-    if (row.value.includes('\n')) {
+    if (isBuild && /[\r\n]/.test(row.value)) {
       errors.push(`“${name}” has a line break. Cloudflare's build variable field is single-line.`);
     }
     counts.set(name, (counts.get(name) ?? 0) + 1);
