@@ -201,6 +201,75 @@ export function validateRows(rows: EnvVar[], target: EnvTarget = 'build-producti
   return errors;
 }
 
+export type CopyMode = 'replace' | 'add-missing' | 'upsert';
+
+export type ProdPreviewDiff = {
+  total: number;
+  missing: number;
+  shared: number;
+  identical: boolean;
+};
+
+export function diffProdToPreview(prodRows: EnvVar[], previewRows: EnvVar[]): ProdPreviewDiff {
+  const prodVars = toPayload(prodRows);
+  const previewVars = toPayload(previewRows);
+  const previewNames = new Set(previewVars.map((row) => row.var_name));
+
+  let missing = 0;
+  for (const item of prodVars) {
+    if (!previewNames.has(item.var_name)) missing++;
+  }
+
+  const identical =
+    prodVars.length === previewVars.length &&
+    prodVars.every(
+      (item, index) =>
+        item.var_name === previewVars[index]!.var_name &&
+        item.value === previewVars[index]!.value &&
+        item.is_secret === previewVars[index]!.is_secret,
+    );
+
+  return {
+    total: prodVars.length,
+    missing,
+    shared: prodVars.length - missing,
+    identical,
+  };
+}
+
+/**
+ * Copies named staged variables from a source list into a target list,
+ * cloning every entry so editing either environment never mutates the other.
+ */
+export function copyEnvVars(sourceRows: EnvVar[], targetRows: EnvVar[], mode: CopyMode): EnvVar[] {
+  const sourceVars = toPayload(sourceRows);
+  if (mode === 'replace') {
+    return sourceVars.map((row) => ({ ...row }));
+  }
+
+  const next = targetRows
+    .filter((row) => row.var_name.trim() !== '' || row.value !== '')
+    .map((row) => ({ ...row, var_name: row.var_name.trim() }));
+  const indexByName = new Map<string, number>();
+  next.forEach((row, index) => {
+    if (row.var_name !== '' && !indexByName.has(row.var_name)) {
+      indexByName.set(row.var_name, index);
+    }
+  });
+
+  for (const item of sourceVars) {
+    const existingIndex = indexByName.get(item.var_name);
+    if (existingIndex === undefined) {
+      indexByName.set(item.var_name, next.length);
+      next.push({ ...item });
+    } else if (mode === 'upsert') {
+      next[existingIndex] = { ...item };
+    }
+  }
+
+  return next;
+}
+
 export function toPayload(rows: EnvVar[]): EnvVar[] {
   return rows
     .filter((row) => row.var_name.trim() !== '')

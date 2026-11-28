@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mergeEnv, parseEnv, parsePaste, toPayload, validateRows } from './env.ts';
+import { copyEnvVars, diffProdToPreview, mergeEnv, parseEnv, parsePaste, toPayload, validateRows } from './env.ts';
 
 test('parses a .env with comments, export, quotes and inline comments', () => {
   const { vars, skipped } = parseEnv(`
@@ -152,4 +152,64 @@ test('payload trims names and drops empty drafts', () => {
     ]),
     [{ var_name: 'A', value: '1', is_secret: true }],
   );
+});
+
+test('diffProdToPreview detects missing, shared, and identical lists', () => {
+  const prod = [
+    { var_name: 'API_URL', value: 'https://prod.example', is_secret: false },
+    { var_name: 'SECRET_KEY', value: 'prod-secret', is_secret: true },
+    { var_name: '', value: '', is_secret: false },
+  ];
+  const samePreview = [
+    { var_name: 'API_URL', value: 'https://prod.example', is_secret: false },
+    { var_name: 'SECRET_KEY', value: 'prod-secret', is_secret: true },
+  ];
+  assert.deepEqual(diffProdToPreview(prod, samePreview), {
+    total: 2,
+    missing: 0,
+    shared: 2,
+    identical: true,
+  });
+
+  const customPreview = [
+    { var_name: 'API_URL', value: 'https://preview.example', is_secret: false },
+    { var_name: 'EXTRA', value: '1', is_secret: true },
+  ];
+  assert.deepEqual(diffProdToPreview(prod, customPreview), {
+    total: 2,
+    missing: 1,
+    shared: 1,
+    identical: false,
+  });
+});
+
+test('copyEnvVars supports replace, add-missing, and upsert without shared object references', () => {
+  const prod = [
+    { var_name: 'API_URL', value: 'https://prod.example', is_secret: false },
+    { var_name: 'NEW_KEY', value: 'abc', is_secret: true },
+  ];
+  const preview = [
+    { var_name: 'API_URL', value: 'https://preview.example', is_secret: false },
+    { var_name: '', value: '', is_secret: false },
+  ];
+
+  const addedMissing = copyEnvVars(prod, preview, 'add-missing');
+  assert.deepEqual(addedMissing, [
+    { var_name: 'API_URL', value: 'https://preview.example', is_secret: false },
+    { var_name: 'NEW_KEY', value: 'abc', is_secret: true },
+  ]);
+
+  const upserted = copyEnvVars(
+    [{ var_name: 'API_URL', value: 'https://updated.example', is_secret: true }],
+    preview,
+    'upsert',
+  );
+  assert.deepEqual(upserted, [
+    { var_name: 'API_URL', value: 'https://updated.example', is_secret: true },
+  ]);
+
+  const replaced = copyEnvVars(prod, preview, 'replace');
+  assert.deepEqual(replaced, prod);
+  replaced[0]!.value = 'mutated';
+  assert.equal(prod[0]!.value, 'https://prod.example');
 });

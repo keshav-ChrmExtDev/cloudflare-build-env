@@ -234,16 +234,60 @@ html.is-popup .app {
   white-space: nowrap;
 }
 
+.scope-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .env-switch {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   max-width: 100%;
+  min-height: 30px;
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--ground);
+}
+
+.copy-env-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--control);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: 500 12px/1 var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+}
+
+.copy-env-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.copy-env-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.copy-env-btn:disabled {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.copy-env-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .env-pill {
@@ -548,6 +592,10 @@ tbody tr:focus-within .remove,
   color: var(--text);
 }
 
+.empty-actions {
+  margin-top: 12px;
+}
+
 /* ── Notice / Validation Banner ──────────────────────────────────────────── */
 
 .banner {
@@ -802,7 +850,7 @@ tbody tr:focus-within .remove,
 }
 
 .dialog {
-  width: min(360px, 100%);
+  width: min(400px, 100%);
   padding: 20px;
   border: 1px solid var(--control);
   border-radius: var(--radius-card);
@@ -830,6 +878,7 @@ tbody tr:focus-within .remove,
 
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 18px;
@@ -874,6 +923,15 @@ tbody tr:focus-within .remove,
     row-gap: 6px;
   }
 
+  .scope-actions {
+    flex-wrap: wrap;
+  }
+
+  .footer {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
   .tab {
     padding-block: 6px;
   }
@@ -913,6 +971,8 @@ tbody tr:focus-within .remove,
 
 @media (forced-colors: active) {
   .btn,
+  .copy-env-btn,
+  .env-switch,
   .dialog,
   .type-chip,
   th,

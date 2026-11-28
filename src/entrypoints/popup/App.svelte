@@ -2,6 +2,8 @@
   import { tick } from 'svelte';
   import {
     NAME_RE,
+    copyEnvVars,
+    diffProdToPreview,
     mergeEnv,
     parsePaste,
     toPayload,
@@ -62,7 +64,7 @@
   let syncing: boolean = $state(false);
   let stopping: boolean = $state(false);
   let remoteRunning = $state<RunState | null>(null);
-  let confirmAction: 'sync' | 'clear' | null = $state(null);
+  let confirmAction: 'sync' | 'clear' | 'copy-prod' | null = $state(null);
   let feedback: Feedback = $state(null);
   let runLog: string[] = $state([]);
   let logOpen: boolean = $state(false);
@@ -125,6 +127,16 @@
   const runtimeProdCount = $derived(toPayload(lists['runtime-production']).length);
   const runtimePreviewCount = $derived(toPayload(lists['runtime-preview']).length);
   const runtimeTotalCount = $derived(runtimeProdCount + runtimePreviewCount);
+
+  const envProdTarget: EnvTarget = $derived(
+    activeSection === 'build' ? 'build-production' : 'runtime-production',
+  );
+  const envPreviewTarget: EnvTarget = $derived(
+    activeSection === 'build' ? 'build-preview' : 'runtime-preview',
+  );
+  const prodPreviewDiff = $derived(
+    diffProdToPreview(lists[envProdTarget], lists[envPreviewTarget]),
+  );
 
   const envProdCount = $derived(activeSection === 'build' ? buildProdCount : runtimeProdCount);
   const envPreviewCount = $derived(
@@ -221,7 +233,7 @@
         remoteRunning = null;
         stopping = false;
         lastRunState = null;
-        feedback = { text: 'Cloudflare page was reloaded — check page state.', tone: 'neutral' };
+        feedback = { text: 'Cloudflare page was reloaded. Check page state.', tone: 'neutral' };
         persist();
       }
     } catch {
@@ -669,6 +681,85 @@
     persist();
   }
 
+  function commitCopyToPreview(nextVars: EnvVar[], noticeText: string) {
+    const target = envPreviewTarget;
+    if (gridEl && !restoringScroll) {
+      scrollByTarget[activeTarget] = gridEl.scrollTop;
+    }
+    lists[target] = nextVars.length > 0 ? [...nextVars, blankRow()] : [blankRow()];
+    if (activeSection === 'build') buildEnv = 'preview';
+    else runtimeEnv = 'preview';
+    selected = [];
+    confirmAction = null;
+    runLog = [];
+    logOpen = false;
+    lastRunState = null;
+    feedback = { text: noticeText, tone: 'ok' };
+    scrollByTarget[target] = 0;
+    persist();
+    void restoreScroll(target);
+    if (triggerEl) {
+      setTimeout(() => triggerEl?.focus(), 0);
+      triggerEl = null;
+    }
+  }
+
+  function requestCopyProdToPreview() {
+    if (busy) return;
+    if (prodPreviewDiff.total === 0) {
+      feedback = {
+        text: `No staged ${sectionLabel} Production variables to copy.`,
+        tone: 'neutral',
+      };
+      return;
+    }
+    if (prodPreviewDiff.identical) {
+      feedback = {
+        text: `${sectionLabel} Previews Base already matches Production (${prodPreviewDiff.total}).`,
+        tone: 'neutral',
+      };
+      return;
+    }
+    if (envPreviewCount === 0) {
+      applyCopyProdToPreview('replace');
+      return;
+    }
+    openConfirm('copy-prod');
+  }
+
+  function applyCopyProdToPreview(mode: 'replace' | 'add-missing') {
+    if (busy) return;
+    const prodCount = prodPreviewDiff.total;
+    const addedCount = prodPreviewDiff.missing;
+    const nextVars = copyEnvVars(lists[envProdTarget], lists[envPreviewTarget], mode);
+    const noticeText =
+      mode === 'add-missing'
+        ? `Added ${addedCount} new ${sectionLabel} Production ${addedCount === 1 ? 'variable' : 'variables'} to Previews Base.`
+        : envPreviewCount === 0
+          ? `Copied ${prodCount} ${sectionLabel} Production ${prodCount === 1 ? 'variable' : 'variables'} to Previews Base.`
+          : `Replaced ${sectionLabel} Previews Base with ${prodCount} ${prodCount === 1 ? 'variable' : 'variables'} from Production.`;
+    commitCopyToPreview(nextVars, noticeText);
+  }
+
+  function copySelectedToPreview() {
+    if (busy || activeEnv !== 'production' || selected.length === 0) return;
+    const chosen = toPayload(
+      selected.map((i) => rows[i]).filter((r): r is EnvVar => Boolean(r)),
+    );
+    if (chosen.length === 0) {
+      feedback = {
+        text: 'Selected rows must have variable names to copy.',
+        tone: 'error',
+      };
+      return;
+    }
+    const nextVars = copyEnvVars(chosen, lists[envPreviewTarget], 'upsert');
+    commitCopyToPreview(
+      nextVars,
+      `Copied ${chosen.length} selected ${chosen.length === 1 ? 'variable' : 'variables'} to ${sectionLabel} Previews Base.`,
+    );
+  }
+
   function applyParsedEnv(parsed: EnvVar[], replaceIndex?: number) {
     if (replaceIndex !== undefined) {
       const before = rows.slice(0, replaceIndex);
@@ -751,7 +842,9 @@
 
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
-      if (confirmAction) {
+      if (confirmAction === 'copy-prod') {
+        applyCopyProdToPreview('replace');
+      } else if (confirmAction) {
         void confirm();
       } else if (canSync) {
         openConfirm('sync');
@@ -761,7 +854,7 @@
 
   // ── Confirm dialog ─────────────────────────────────────────────────────────
 
-  function openConfirm(action: 'sync' | 'clear') {
+  function openConfirm(action: 'sync' | 'clear' | 'copy-prod') {
     triggerEl = document.activeElement as HTMLElement | null;
     confirmAction = action;
   }
@@ -827,7 +920,7 @@
   }
 
   async function confirm() {
-    if (!confirmAction || busy) return;
+    if ((confirmAction !== 'sync' && confirmAction !== 'clear') || busy) return;
     const action = confirmAction;
     const target = activeTarget;
     const label = targetFullLabel;
@@ -855,7 +948,7 @@
       }
 
       if (response.stopped) {
-        const msg = response.error ?? `Stopped ${label} sync — ${response.rows} on page.`;
+        const msg = response.error ?? `Stopped ${label} sync (${response.rows} on page).`;
         applyRunState({ status: 'stopped', target, message: msg, log: response.log });
         targetsStatus = {
           ...targetsStatus,
@@ -874,8 +967,8 @@
             : 'review changes in Cloudflare.';
         const msg =
           action === 'clear' || isSyncClear
-            ? `Cleared ${label} variables — ${saveReminder}`
-            : `Synced ${n} ${label} ${n === 1 ? 'variable' : 'variables'} — ${saveReminder}`;
+            ? `Cleared ${label} variables. ${saveReminder}`
+            : `Synced ${n} ${label} ${n === 1 ? 'variable' : 'variables'}. ${saveReminder}`;
         applyRunState({ status: 'done', target, message: msg, log: response.log });
         targetsStatus = {
           ...targetsStatus,
@@ -920,6 +1013,76 @@
   </header>
 
   <nav class="tabs" aria-label="Variable scope">
+    <div class="scope-actions">
+      <!-- svelte-ignore a11y_interactive_supports_focus -->
+      <div
+        class="env-switch"
+        role="tablist"
+        aria-label={`${sectionLabel} environment`}
+        onkeydown={(e) =>
+          onTablistKeydown(e, (dir) => {
+            const next = dir === 'first' ? 'production' : dir === 'last' ? 'preview' : activeEnv === 'production' ? 'preview' : 'production';
+            switchEnv(next);
+            document.getElementById(next === 'production' ? 'tab-env-prod' : 'tab-env-preview')?.focus();
+          })}
+      >
+        <button
+          type="button"
+          role="tab"
+          id="tab-env-prod"
+          class="env-pill"
+          class:is-active={activeEnv === 'production'}
+          aria-selected={activeEnv === 'production'}
+          tabindex={activeEnv === 'production' ? 0 : -1}
+          onclick={() => switchEnv('production')}
+        >
+          {#if envProdFound}
+            <span class="tab-dot" aria-hidden="true"></span>
+          {/if}
+          <span>Production</span>
+          <span class="tab-count">{envProdCount}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-env-preview"
+          class="env-pill"
+          class:is-active={activeEnv === 'preview'}
+          aria-selected={activeEnv === 'preview'}
+          tabindex={activeEnv === 'preview' ? 0 : -1}
+          onclick={() => switchEnv('preview')}
+        >
+          {#if envPreviewFound}
+            <span class="tab-dot" aria-hidden="true"></span>
+          {/if}
+          <span>Previews Base</span>
+          <span class="tab-count">{envPreviewCount}</span>
+        </button>
+      </div>
+
+      {#if activeEnv === 'preview'}
+        <button
+          id="copy-prod-preview-btn"
+          type="button"
+          class="copy-env-btn"
+          disabled={busy || envProdCount === 0}
+          onclick={requestCopyProdToPreview}
+          aria-label={`Copy ${sectionLabel} Production variables to Previews Base`}
+          title={envProdCount === 0
+            ? `Stage ${sectionLabel} Production variables first`
+            : prodPreviewDiff.identical
+              ? `${sectionLabel} Previews Base already matches Production`
+              : `Copy ${envProdCount} staged ${sectionLabel} Production ${envProdCount === 1 ? 'variable' : 'variables'} to Previews Base`}
+        >
+          <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+            <rect x="1.75" y="4.25" width="7" height="8" rx="1.2" stroke="currentColor" stroke-width="1.25" />
+            <path d="M5 4.25V2.75A1 1 0 0 1 6 1.75h5.25a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H8.75" stroke="currentColor" stroke-width="1.25" />
+          </svg>
+          <span>Copy from Prod</span>
+        </button>
+      {/if}
+    </div>
+
     <!-- svelte-ignore a11y_interactive_supports_focus -->
     <div
       class="tab-list"
@@ -965,52 +1128,6 @@
         {/if}
         <span>Runtime</span>
         <span class="tab-count">{runtimeTotalCount}</span>
-      </button>
-    </div>
-
-    <!-- svelte-ignore a11y_interactive_supports_focus -->
-    <div
-      class="env-switch"
-      role="tablist"
-      aria-label={`${sectionLabel} environment`}
-      onkeydown={(e) =>
-        onTablistKeydown(e, (dir) => {
-          const next = dir === 'first' ? 'production' : dir === 'last' ? 'preview' : activeEnv === 'production' ? 'preview' : 'production';
-          switchEnv(next);
-          document.getElementById(next === 'production' ? 'tab-env-prod' : 'tab-env-preview')?.focus();
-        })}
-    >
-      <button
-        type="button"
-        role="tab"
-        id="tab-env-prod"
-        class="env-pill"
-        class:is-active={activeEnv === 'production'}
-        aria-selected={activeEnv === 'production'}
-        tabindex={activeEnv === 'production' ? 0 : -1}
-        onclick={() => switchEnv('production')}
-      >
-        {#if envProdFound}
-          <span class="tab-dot" aria-hidden="true"></span>
-        {/if}
-        <span>Production</span>
-        <span class="tab-count">{envProdCount}</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-env-preview"
-        class="env-pill"
-        class:is-active={activeEnv === 'preview'}
-        aria-selected={activeEnv === 'preview'}
-        tabindex={activeEnv === 'preview' ? 0 : -1}
-        onclick={() => switchEnv('preview')}
-      >
-        {#if envPreviewFound}
-          <span class="tab-dot" aria-hidden="true"></span>
-        {/if}
-        <span>Previews Base</span>
-        <span class="tab-count">{envPreviewCount}</span>
       </button>
     </div>
   </nav>
@@ -1103,7 +1220,7 @@
                 </span>
               {:else if duplicate}
                 <span id="err-dup-{index}" class="sr-only" role="alert">
-                  Duplicate name — each variable name must be unique.
+                  Duplicate name: each variable name must be unique.
                 </span>
               {/if}
             </td>
@@ -1194,6 +1311,18 @@
             Leave empty and click <strong>Sync · Remove all</strong> to clear Cloudflare.
           {/if}
         </p>
+        {#if activeEnv === 'preview' && envProdCount > 0}
+          <div class="empty-actions">
+            <button
+              type="button"
+              class="btn secondary sm"
+              disabled={busy}
+              onclick={requestCopyProdToPreview}
+            >
+              Copy {envProdCount} {envProdCount === 1 ? 'variable' : 'variables'} from {sectionLabel} Production
+            </button>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>
@@ -1276,6 +1405,17 @@
       </div>
 
       <div class="footer-right">
+        {#if activeEnv === 'production'}
+          <button
+            class="btn secondary"
+            type="button"
+            disabled={busy}
+            onclick={copySelectedToPreview}
+            aria-label={`Copy ${selected.length} selected ${selected.length === 1 ? 'row' : 'rows'} to ${sectionLabel} Previews Base`}
+          >
+            Copy to Preview
+          </button>
+        {/if}
         <button
           class="btn secondary"
           type="button"
@@ -1354,7 +1494,7 @@
   </footer>
 
   {#if confirmAction}
-    {@const removingAll = confirmAction === 'clear' || willClearViaSync}
+    {@const removingAll = confirmAction === 'clear' || (confirmAction === 'sync' && willClearViaSync)}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="overlay"
@@ -1370,42 +1510,74 @@
       bind:this={dialogEl}
     >
       <div class="dialog">
-        <h2 id="confirm-title">
-          {#if confirmAction === 'clear'}
-            Clear all {targetFullLabel} variables?
-          {:else if willClearViaSync}
-            Remove all {cfRowCount} {targetFullLabel} {cfRowCount === 1 ? 'variable' : 'variables'}?
-          {:else}
-            Sync {payload.length} {targetFullLabel} {payload.length === 1 ? 'variable' : 'variables'}?
-          {/if}
-        </h2>
-        <p id="confirm-desc">
-          {#if confirmAction === 'clear'}
-            This deletes every {targetFullLabel} variable and secret from Cloudflare while keeping your staged list here.
-            {activeSection === 'build' ? 'Remember to click Save in the dashboard afterward.' : 'Review or deploy changes in Cloudflare if prompted.'}
-          {:else if willClearViaSync}
-            Your staged {targetFullLabel} list is empty. Syncing will delete all {cfRowCount} existing {targetFullLabel} variables and secrets from Cloudflare.
-          {:else}
-            This replaces existing {targetFullLabel} variables on Cloudflare with your {payload.length} staged {payload.length === 1 ? 'variable' : 'variables'}.
-            {activeSection === 'build' ? 'Remember to click Save in the dashboard afterward.' : 'Review or deploy changes in Cloudflare if prompted.'}
-          {/if}
-        </p>
-        <div class="dialog-actions">
-          <button class="btn secondary" type="button" onclick={cancelConfirm}>Cancel</button>
-          <button
-            class="btn {removingAll ? 'danger' : 'primary'}"
-            type="button"
-            onclick={confirm}
-          >
-            {#if confirmAction === 'clear'}
-              Clear all
-            {:else if willClearViaSync}
-              Remove all
+        {#if confirmAction === 'copy-prod'}
+          <h2 id="confirm-title">
+            Copy {prodPreviewDiff.total} {sectionLabel} Production {prodPreviewDiff.total === 1 ? 'variable' : 'variables'} to Previews Base?
+          </h2>
+          <p id="confirm-desc">
+            {#if prodPreviewDiff.missing > 0}
+              {sectionLabel} Previews Base already has {envPreviewCount} staged {envPreviewCount === 1 ? 'variable' : 'variables'}. Add the {prodPreviewDiff.missing} missing {prodPreviewDiff.missing === 1 ? 'variable' : 'variables'} to keep existing Preview overrides, or replace the whole list.
             {:else}
-              Sync to Cloudflare
+              {sectionLabel} Previews Base already has {envPreviewCount} staged {envPreviewCount === 1 ? 'variable' : 'variables'} with matching names, including different values or secret flags.
             {/if}
-          </button>
-        </div>
+          </p>
+          <div class="dialog-actions">
+            <button class="btn secondary" type="button" onclick={cancelConfirm}>Cancel</button>
+            {#if prodPreviewDiff.missing > 0}
+              <button
+                class="btn secondary"
+                type="button"
+                onclick={() => applyCopyProdToPreview('add-missing')}
+              >
+                Add {prodPreviewDiff.missing} new
+              </button>
+            {/if}
+            <button
+              class="btn primary"
+              type="button"
+              onclick={() => applyCopyProdToPreview('replace')}
+            >
+              Replace all
+            </button>
+          </div>
+        {:else}
+          <h2 id="confirm-title">
+            {#if confirmAction === 'clear'}
+              Clear all {targetFullLabel} variables?
+            {:else if willClearViaSync}
+              Remove all {cfRowCount} {targetFullLabel} {cfRowCount === 1 ? 'variable' : 'variables'}?
+            {:else}
+              Sync {payload.length} {targetFullLabel} {payload.length === 1 ? 'variable' : 'variables'}?
+            {/if}
+          </h2>
+          <p id="confirm-desc">
+            {#if confirmAction === 'clear'}
+              This deletes every {targetFullLabel} variable and secret from Cloudflare while keeping your staged list here.
+              {activeSection === 'build' ? 'Remember to click Save in the dashboard afterward.' : 'Review or deploy changes in Cloudflare if prompted.'}
+            {:else if willClearViaSync}
+              Your staged {targetFullLabel} list is empty. Syncing will delete all {cfRowCount} existing {targetFullLabel} variables and secrets from Cloudflare.
+            {:else}
+              This replaces existing {targetFullLabel} variables on Cloudflare with your {payload.length} staged {payload.length === 1 ? 'variable' : 'variables'}.
+              {activeSection === 'build' ? 'Remember to click Save in the dashboard afterward.' : 'Review or deploy changes in Cloudflare if prompted.'}
+            {/if}
+          </p>
+          <div class="dialog-actions">
+            <button class="btn secondary" type="button" onclick={cancelConfirm}>Cancel</button>
+            <button
+              class="btn {removingAll ? 'danger' : 'primary'}"
+              type="button"
+              onclick={confirm}
+            >
+              {#if confirmAction === 'clear'}
+                Clear all
+              {:else if willClearViaSync}
+                Remove all
+              {:else}
+                Sync to Cloudflare
+              {/if}
+            </button>
+          </div>
+        {/if}
       </div>
     </div>
   {/if}
