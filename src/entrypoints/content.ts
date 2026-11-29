@@ -353,8 +353,8 @@ function pingEnvSection(
 ) {
   if (!section) {
     return {
-      production: { found: false, rows: 0 },
-      preview: { found: false, rows: 0 },
+      production: { found: false, tabFound: false, rows: 0 },
+      preview: { found: false, tabFound: false, rows: 0 },
     };
   }
 
@@ -363,8 +363,8 @@ function pingEnvSection(
 
   if (!production && !preview) {
     return {
-      production: { found: true, rows: visibleRows },
-      preview: { found: false, rows: 0 },
+      production: { found: true, tabFound: false, rows: visibleRows },
+      preview: { found: false, tabFound: false, rows: 0 },
     };
   }
 
@@ -378,14 +378,22 @@ function pingEnvSection(
 
   if (previewSelected) {
     return {
-      production: { found: prodFound, rows: prodFound && hiddenPanel ? getHiddenCount(hiddenPanel) : 0 },
-      preview: { found: previewFound, rows: visibleRows },
+      production: {
+        found: prodFound,
+        tabFound: prodFound,
+        rows: prodFound && hiddenPanel ? getHiddenCount(hiddenPanel) : 0,
+      },
+      preview: { found: previewFound, tabFound: previewFound, rows: visibleRows },
     };
   }
 
   return {
-    production: { found: prodFound, rows: prodFound ? visibleRows : 0 },
-    preview: { found: previewFound, rows: previewFound && hiddenPanel ? getHiddenCount(hiddenPanel) : 0 },
+    production: { found: prodFound, tabFound: prodFound, rows: prodFound ? visibleRows : 0 },
+    preview: {
+      found: previewFound,
+      tabFound: previewFound,
+      rows: previewFound && hiddenPanel ? getHiddenCount(hiddenPanel) : 0,
+    },
   };
 }
 
@@ -394,6 +402,13 @@ function isRuntimeContainer(el: Element): boolean {
   if (el.querySelector(RUNTIME_TABLE)) return true;
   const heading = normalizeText(el.querySelector('h2, h3, [data-sentry-component="SettingsCardTitle"]'));
   return /runtime variables/i.test(heading);
+}
+
+function hasBuildControls(container: HTMLElement): boolean {
+  const hasVisibleRowOrInput = [
+    ...container.querySelectorAll<HTMLElement>(`${BUILD_ROW}, input[id^="buildvar-key"]`),
+  ].some(isVisible);
+  return hasVisibleRowOrInput || getBuildAddButton(container) !== null;
 }
 
 function findBuildCard(): HTMLElement | null {
@@ -407,12 +422,12 @@ function findBuildCard(): HTMLElement | null {
       directMarker.closest<HTMLElement>(`${PAGE_SECTION}, section`) ??
       directMarker.closest<HTMLElement>(SETTINGS_CARD) ??
       directMarker.parentElement;
-    if (container && isVisible(container) && !isRuntimeContainer(container)) {
+    if (container && isVisible(container) && !isRuntimeContainer(container) && hasBuildControls(container)) {
       return container;
     }
   }
 
-  // 2. Fallback by heading ("Builds" or "Variables and secrets" with build markers / empty state).
+  // 2. Fallback by heading ("Builds" or "Variables and secrets" with build controls).
   const containers = [...document.querySelectorAll<HTMLElement>(`${PAGE_SECTION}, ${SETTINGS_CARD}, section`)];
   return (
     containers.find((container) => {
@@ -420,14 +435,11 @@ function findBuildCard(): HTMLElement | null {
       const heading = normalizeText(
         container.querySelector(':scope > header h2, :scope > header h3, [data-sentry-component="SettingsCardTitle"], h2, h3'),
       );
-      if (/^builds$/i.test(heading) || /build.*variables/i.test(heading)) return true;
+      if (/^builds$/i.test(heading) || /build.*variables/i.test(heading)) {
+        return hasBuildControls(container);
+      }
       if (/variables and secrets/i.test(heading)) {
-        return Boolean(
-          container.querySelector(BUILD_ROW) ||
-            container.querySelector(BUILD_TABLE) ||
-            container.querySelector(EMPTY_ROW) ||
-            container.querySelector('input[id^="buildvar-key"]'),
-        );
+        return hasBuildControls(container);
       }
       return false;
     }) ?? null
@@ -497,29 +509,52 @@ function getBuildRows(card: HTMLElement): BuildRow[] {
   return rows;
 }
 
-function getBuildAddButton(card: HTMLElement): HTMLButtonElement | null {
-  const scope =
-    [...card.querySelectorAll<HTMLElement>(`${BUILD_TABLE}, ${EMPTY_ROW}, ${SETTINGS_CARD}`)].find(isVisible) ??
-    card;
-
-  const emptyRowBtn = scope.querySelector<HTMLButtonElement>(
-    '[data-sentry-component="SettingsEmptyRow"] button, [data-kumo-component="Button"]',
+function findAddButtonInScope(root: HTMLElement): HTMLButtonElement | null {
+  const emptyRowBtn = root.querySelector<HTMLButtonElement>(
+    '[data-sentry-component="SettingsEmptyRow"] button',
   );
-  if (emptyRowBtn && isVisible(emptyRowBtn) && /^add(\s+(row|variable|secret))?$/i.test(normalizeText(emptyRowBtn))) {
+  if (
+    emptyRowBtn &&
+    isVisible(emptyRowBtn) &&
+    !emptyRowBtn.disabled &&
+    emptyRowBtn.getAttribute('aria-disabled') !== 'true' &&
+    /^add(\s+(row|variable|secret))?$/i.test(normalizeText(emptyRowBtn))
+  ) {
     return emptyRowBtn;
   }
 
-  const footer = scope.querySelector<HTMLButtonElement>('[data-sentry-component="AddRowFooter"] button');
-  if (footer && isVisible(footer)) return footer;
+  const footer = root.querySelector<HTMLButtonElement>('[data-sentry-component="AddRowFooter"] button');
+  if (
+    footer &&
+    isVisible(footer) &&
+    !footer.disabled &&
+    footer.getAttribute('aria-disabled') !== 'true'
+  ) {
+    return footer;
+  }
 
   return (
-    [...scope.querySelectorAll<HTMLButtonElement>('button')].find((btn) => {
-      if (!isVisible(btn) || btn.disabled) return false;
+    [...root.querySelectorAll<HTMLButtonElement>('button')].find((btn) => {
+      if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
       const text = normalizeText(btn);
       const aria = btn.getAttribute('aria-label') ?? '';
-      return /^add(\s+(row|variable|secret))?$/i.test(text) || /^add(\s+(row|variable|secret))?$/i.test(aria);
+      return (
+        /^add(\s+(row|variable|secret))?$/i.test(text) ||
+        /^add(\s+(row|variable|secret))?$/i.test(aria)
+      );
     }) ?? null
   );
+}
+
+function getBuildAddButton(card: HTMLElement): HTMLButtonElement | null {
+  const inner = [...card.querySelectorAll<HTMLElement>(`${BUILD_TABLE}, ${EMPTY_ROW}`)].find(
+    isVisible,
+  );
+  if (inner) {
+    const btn = findAddButtonInScope(inner);
+    if (btn) return btn;
+  }
+  return findAddButtonInScope(card);
 }
 
 async function setBuildType(row: BuildRow, secret: boolean, signal?: AbortSignal) {
@@ -884,6 +919,8 @@ async function run(
         return { ok: false, target, found: false, rows: 0, log: [...state.log], error: msg };
       }
 
+      const { production: prodTab, preview: previewTab } = getEnvTabs(section);
+      const hasSectionTabs = Boolean(prodTab || previewTab);
       const hasEnv = await ensureSectionEnv(section, env, 'Runtime variables and secrets', report, signal);
       if (!hasEnv) {
         const msg = `Could not find the ${envLabel} tab in Runtime variables and secrets.`;
@@ -894,17 +931,18 @@ async function run(
         return { ok: false, target, found: false, rows: 0, log: [...state.log], error: msg };
       }
 
-      report(`Found Runtime variables and secrets (${envLabel})`);
+      report(hasSectionTabs ? `Found Runtime variables and secrets (${envLabel})` : 'Found Runtime variables and secrets');
       const deleted = await deleteAllRows(() => getRuntimeRows(section), report, signal);
       const added = type === 'cf-sync' ? await addRuntimeVars(section, vars, report, signal) : 0;
       const finalCount = getRuntimeRows(section).length;
 
+      const scopeSuffix = hasSectionTabs ? ` ${envLabel}` : ' runtime';
       const doneMsg =
         type === 'cf-clear' || vars.length === 0
           ? deleted > 0
-            ? `Cleared ${deleted} ${envLabel} ${deleted === 1 ? 'variable' : 'variables'} — review changes in Cloudflare.`
+            ? `Cleared ${deleted}${scopeSuffix} ${deleted === 1 ? 'variable' : 'variables'} — review changes in Cloudflare.`
             : 'Nothing to clear.'
-          : `Synced ${added} ${envLabel} ${added === 1 ? 'variable' : 'variables'} — review changes in Cloudflare.`;
+          : `Synced ${added}${scopeSuffix} ${added === 1 ? 'variable' : 'variables'} — review changes in Cloudflare.`;
 
       state.status = 'done';
       state.message = doneMsg;
@@ -925,6 +963,8 @@ async function run(
       return { ok: false, target, found: false, rows: 0, log: [...state.log], error: msg };
     }
 
+    const { production: buildProdTab, preview: buildPreviewTab } = getEnvTabs(card);
+    const hasBuildTabs = Boolean(buildProdTab || buildPreviewTab);
     const hasEnv = await ensureSectionEnv(card, env, 'Builds', report, signal);
     if (!hasEnv) {
       const msg = `Could not find the ${envLabel} tab in Builds.`;
@@ -935,7 +975,7 @@ async function run(
       return { ok: false, target, found: false, rows: 0, log: [...state.log], error: msg };
     }
 
-    report(`Found Builds variables (${envLabel})`);
+    report(hasBuildTabs ? `Found Builds variables (${envLabel})` : 'Found Builds variables');
     const deleted = await deleteAllRows(
       () =>
         getBuildRows(card)
@@ -947,12 +987,13 @@ async function run(
     const added = type === 'cf-sync' ? await addBuildRows(card, vars, report, signal) : 0;
     const finalCount = getBuildRows(card).filter((row) => row.name.value.trim() !== '').length;
 
+    const buildScopeSuffix = hasBuildTabs ? ` ${envLabel}` : '';
     const doneMsg =
       type === 'cf-clear' || vars.length === 0
         ? deleted > 0
-          ? `Cleared ${deleted} build ${envLabel} ${deleted === 1 ? 'variable' : 'variables'} — remember to save in Cloudflare.`
+          ? `Cleared ${deleted} build${buildScopeSuffix} ${deleted === 1 ? 'variable' : 'variables'} — remember to save in Cloudflare.`
           : 'Nothing to clear.'
-        : `Synced ${added} build ${envLabel} ${added === 1 ? 'variable' : 'variables'} — remember to save in Cloudflare.`;
+        : `Synced ${added} build${buildScopeSuffix} ${added === 1 ? 'variable' : 'variables'} — remember to save in Cloudflare.`;
 
     state.status = 'done';
     state.message = doneMsg;

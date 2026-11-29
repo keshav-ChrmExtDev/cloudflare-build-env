@@ -3,12 +3,13 @@
   import {
     NAME_RE,
     copyEnvVars,
-    diffProdToPreview,
+    diffEnvVars,
     mergeEnv,
     parsePaste,
     toPayload,
     validateRows,
     type ActionResponse,
+    type EnvDiff,
     type EnvTarget,
     type EnvVar,
     type PingResponse,
@@ -22,6 +23,18 @@
   type Feedback = { text: string; tone: 'ok' | 'error' | 'neutral' } | null;
   type SectionTab = 'build' | 'runtime';
   type EnvKind = 'production' | 'preview';
+  type CopyKind = 'copy-prod' | 'copy-build';
+  type CopySpec = {
+    kind: CopyKind;
+    sourceTarget: EnvTarget;
+    destTarget: EnvTarget;
+    destEnv: EnvKind;
+    sourceLabel: string;
+    destLabel: string;
+    diff: EnvDiff;
+    destCount: number;
+    existingNote: string;
+  };
 
   type ListsState = Record<EnvTarget, EnvVar[]>;
   type TargetsStatus = Record<EnvTarget, TargetStatus>;
@@ -34,10 +47,10 @@
   const blankRow = (): EnvVar => ({ var_name: '', value: '', is_secret: false });
 
   const emptyTargetsStatus = (): TargetsStatus => ({
-    'build-production': { found: false, rows: 0 },
-    'build-preview': { found: false, rows: 0 },
-    'runtime-production': { found: false, rows: 0 },
-    'runtime-preview': { found: false, rows: 0 },
+    'build-production': { found: false, tabFound: false, rows: 0 },
+    'build-preview': { found: false, tabFound: false, rows: 0 },
+    'runtime-production': { found: false, tabFound: false, rows: 0 },
+    'runtime-preview': { found: false, tabFound: false, rows: 0 },
   });
 
   // ── Extension context guard ────────────────────────────────────────────────
@@ -64,11 +77,12 @@
   let syncing: boolean = $state(false);
   let stopping: boolean = $state(false);
   let remoteRunning = $state<RunState | null>(null);
-  let confirmAction: 'sync' | 'clear' | 'copy-prod' | null = $state(null);
+  let confirmAction: 'sync' | 'clear' | CopyKind | null = $state(null);
   let feedback: Feedback = $state(null);
   let runLog: string[] = $state([]);
   let logOpen: boolean = $state(false);
   let lastRunState: RunState | null = null;
+  let demoMode = false;
 
   let triggerEl: HTMLElement | null = null;
   let dialogEl: HTMLDivElement | null = $state(null);
@@ -85,48 +99,69 @@
 
   // ── Derived ────────────────────────────────────────────────────────────────
 
-  const activeEnv: EnvKind = $derived(activeSection === 'build' ? buildEnv : runtimeEnv);
-  const activeTarget: EnvTarget = $derived(
-    activeSection === 'build'
-      ? buildEnv === 'preview'
-        ? 'build-preview'
-        : 'build-production'
-      : runtimeEnv === 'preview'
-        ? 'runtime-preview'
-        : 'runtime-production',
+  const buildProdFound = $derived(targetsStatus['build-production'].found);
+  const buildProdTabFound = $derived(targetsStatus['build-production'].tabFound);
+  const buildPreviewFound = $derived(targetsStatus['build-preview'].found);
+  const buildPreviewTabFound = $derived(targetsStatus['build-preview'].tabFound);
+  const buildFound = $derived(buildProdFound || buildPreviewFound);
+
+  const runtimeProdFound = $derived(targetsStatus['runtime-production'].found);
+  const runtimeProdTabFound = $derived(targetsStatus['runtime-production'].tabFound);
+  const runtimePreviewFound = $derived(targetsStatus['runtime-preview'].found);
+  const runtimePreviewTabFound = $derived(targetsStatus['runtime-preview'].tabFound);
+  const runtimeFound = $derived(runtimeProdFound || runtimePreviewFound);
+
+  const envProdTabFound = $derived(activeSection === 'build' ? buildProdTabFound : runtimeProdTabFound);
+  const envPreviewTabFound = $derived(
+    activeSection === 'build' ? buildPreviewTabFound : runtimePreviewTabFound,
   );
+  const hasEnvTabs = $derived(envProdTabFound || envPreviewTabFound);
+
+  function resolveEnv(rawEnv: EnvKind, prodTabFound: boolean, previewTabFound: boolean): EnvKind {
+    if (prodTabFound && previewTabFound) return rawEnv;
+    if (previewTabFound) return 'preview';
+    return 'production';
+  }
+
+  function targetFor(section: SectionTab, env: EnvKind): EnvTarget {
+    if (section === 'build') return env === 'preview' ? 'build-preview' : 'build-production';
+    return env === 'preview' ? 'runtime-preview' : 'runtime-production';
+  }
+
+  const selectedEnv: EnvKind = $derived(activeSection === 'build' ? buildEnv : runtimeEnv);
+  const activeEnv: EnvKind = $derived(
+    resolveEnv(selectedEnv, envProdTabFound, envPreviewTabFound),
+  );
+  const activeTarget: EnvTarget = $derived(targetFor(activeSection, activeEnv));
   const rows = $derived(lists[activeTarget]);
 
   const targetShortLabel = $derived(activeEnv === 'preview' ? 'Previews Base' : 'Production');
   const sectionLabel = $derived(activeSection === 'build' ? 'Build' : 'Runtime');
   const targetFullLabel = $derived(
-    `${activeSection === 'build' ? 'build' : 'runtime'} ${targetShortLabel}`,
+    hasEnvTabs
+      ? `${activeSection === 'build' ? 'build' : 'runtime'} ${targetShortLabel}`
+      : activeSection === 'build'
+        ? 'build'
+        : 'runtime',
   );
 
   const activeStatus = $derived(targetsStatus[activeTarget]);
   const connected = $derived(activeStatus.found);
   const cfRowCount = $derived(activeStatus.rows);
 
-  const buildProdFound = $derived(targetsStatus['build-production'].found);
-  const buildPreviewFound = $derived(targetsStatus['build-preview'].found);
-  const buildFound = $derived(buildProdFound || buildPreviewFound);
-
-  const runtimeProdFound = $derived(targetsStatus['runtime-production'].found);
-  const runtimePreviewFound = $derived(targetsStatus['runtime-preview'].found);
-  const runtimeFound = $derived(runtimeProdFound || runtimePreviewFound);
-
-  const envProdFound = $derived(activeSection === 'build' ? buildProdFound : runtimeProdFound);
-  const envPreviewFound = $derived(
-    activeSection === 'build' ? buildPreviewFound : runtimePreviewFound,
-  );
-
   const buildProdCount = $derived(toPayload(lists['build-production']).length);
   const buildPreviewCount = $derived(toPayload(lists['build-preview']).length);
-  const buildTotalCount = $derived(buildProdCount + buildPreviewCount);
+  const buildTotalCount = $derived(
+    (buildProdTabFound || !buildPreviewTabFound ? buildProdCount : 0) +
+      (buildPreviewTabFound ? buildPreviewCount : 0),
+  );
 
   const runtimeProdCount = $derived(toPayload(lists['runtime-production']).length);
   const runtimePreviewCount = $derived(toPayload(lists['runtime-preview']).length);
-  const runtimeTotalCount = $derived(runtimeProdCount + runtimePreviewCount);
+  const runtimeTotalCount = $derived(
+    (runtimeProdTabFound || !runtimePreviewTabFound ? runtimeProdCount : 0) +
+      (runtimePreviewTabFound ? runtimePreviewCount : 0),
+  );
 
   const envProdTarget: EnvTarget = $derived(
     activeSection === 'build' ? 'build-production' : 'runtime-production',
@@ -135,7 +170,10 @@
     activeSection === 'build' ? 'build-preview' : 'runtime-preview',
   );
   const prodPreviewDiff = $derived(
-    diffProdToPreview(lists[envProdTarget], lists[envPreviewTarget]),
+    diffEnvVars(lists[envProdTarget], lists[envPreviewTarget]),
+  );
+  const buildRuntimeDiff = $derived(
+    diffEnvVars(lists['build-production'], lists['runtime-production']),
   );
 
   const envProdCount = $derived(activeSection === 'build' ? buildProdCount : runtimeProdCount);
@@ -143,9 +181,52 @@
     activeSection === 'build' ? buildPreviewCount : runtimePreviewCount,
   );
 
+  function getCopySpec(kind: CopyKind): CopySpec {
+    if (kind === 'copy-prod') {
+      return {
+        kind,
+        sourceTarget: envProdTarget,
+        destTarget: envPreviewTarget,
+        destEnv: 'preview',
+        sourceLabel: `${sectionLabel} Production`,
+        destLabel: `${sectionLabel} Previews Base`,
+        diff: prodPreviewDiff,
+        destCount: envPreviewCount,
+        existingNote: 'keep existing Preview overrides',
+      };
+    }
+    const buildSourceLabel = buildProdTabFound ? 'Build Production' : 'Build';
+    const runtimeDestLabel = runtimeProdTabFound ? 'Runtime Production' : 'Runtime';
+    return {
+      kind,
+      sourceTarget: 'build-production',
+      destTarget: 'runtime-production',
+      destEnv: 'production',
+      sourceLabel: buildSourceLabel,
+      destLabel: runtimeDestLabel,
+      diff: buildRuntimeDiff,
+      destCount: runtimeProdCount,
+      existingNote: 'keep existing Runtime values',
+    };
+  }
+
+  const activeCopySpec: CopySpec | null = $derived(
+    confirmAction === 'copy-prod' || confirmAction === 'copy-build'
+      ? getCopySpec(confirmAction)
+      : null,
+  );
+
   const cfStatusText = $derived.by(() => {
-    if (connected) return `${sectionLabel} · ${targetShortLabel} · ${cfRowCount}`;
-    if (hasCloudflareTab) return `${sectionLabel} ${targetShortLabel} not on page`;
+    if (connected) {
+      return hasEnvTabs
+        ? `${sectionLabel} · ${targetShortLabel} · ${cfRowCount}`
+        : `${sectionLabel} · ${cfRowCount}`;
+    }
+    if (hasCloudflareTab) {
+      return hasEnvTabs
+        ? `${sectionLabel} ${targetShortLabel} not on page`
+        : `${sectionLabel} not on page`;
+    }
     return 'Open Worker → Settings';
   });
 
@@ -205,8 +286,10 @@
 
   async function ping() {
     if (!hasExtensionRuntime) {
-      hasCloudflareTab = false;
-      targetsStatus = emptyTargetsStatus();
+      if (!demoMode) {
+        hasCloudflareTab = false;
+        targetsStatus = emptyTargetsStatus();
+      }
       return;
     }
 
@@ -224,8 +307,12 @@
       const response: PingResponse = await browser.tabs.sendMessage(tab.id, { type: 'cf-ping' });
       if (pingController.signal.aborted) return;
 
+      const prevTarget = activeTarget;
       hasCloudflareTab = true;
       targetsStatus = response.targets;
+      if (activeTarget !== prevTarget) {
+        void restoreScroll(activeTarget);
+      }
 
       if (response.runState) {
         applyRunState(response.runState);
@@ -433,6 +520,22 @@
             ],
           };
           const demo = params.get('demo');
+          demoMode = true;
+          hasCloudflareTab = true;
+          targetsStatus = {
+            'build-production': { found: true, tabFound: demo !== 'no-tabs', rows: 3 },
+            'build-preview': {
+              found: demo !== 'no-preview' && demo !== 'no-tabs',
+              tabFound: demo !== 'no-preview' && demo !== 'no-tabs',
+              rows: demo !== 'no-preview' && demo !== 'no-tabs' ? 2 : 0,
+            },
+            'runtime-production': { found: true, tabFound: demo !== 'no-tabs', rows: 4 },
+            'runtime-preview': {
+              found: demo === 'preview',
+              tabFound: demo === 'preview',
+              rows: demo === 'preview' ? 2 : 0,
+            },
+          };
           if (demo === 'build-preview') {
             activeSection = 'build';
             buildEnv = 'preview';
@@ -565,35 +668,26 @@
     }
     activeSection = section;
     selected = [];
-    const nextEnv = section === 'build' ? buildEnv : runtimeEnv;
-    const nextTarget: EnvTarget =
-      section === 'build'
-        ? nextEnv === 'preview'
-          ? 'build-preview'
-          : 'build-production'
-        : nextEnv === 'preview'
-          ? 'runtime-preview'
-          : 'runtime-production';
+    const nextProdTabFound = section === 'build' ? buildProdTabFound : runtimeProdTabFound;
+    const nextPreviewTabFound = section === 'build' ? buildPreviewTabFound : runtimePreviewTabFound;
+    const nextRawEnv = section === 'build' ? buildEnv : runtimeEnv;
+    const nextEnv = resolveEnv(nextRawEnv, nextProdTabFound, nextPreviewTabFound);
+    const nextTarget = targetFor(section, nextEnv);
     persist();
     void restoreScroll(nextTarget);
   }
 
   function switchEnv(env: EnvKind) {
     if (activeEnv === env || busy) return;
+    if (env === 'production' && !envProdTabFound) return;
+    if (env === 'preview' && !envPreviewTabFound) return;
     if (gridEl && !restoringScroll) {
       scrollByTarget[activeTarget] = gridEl.scrollTop;
     }
     if (activeSection === 'build') buildEnv = env;
     else runtimeEnv = env;
     selected = [];
-    const nextTarget: EnvTarget =
-      activeSection === 'build'
-        ? env === 'preview'
-          ? 'build-preview'
-          : 'build-production'
-        : env === 'preview'
-          ? 'runtime-preview'
-          : 'runtime-production';
+    const nextTarget = targetFor(activeSection, env);
     persist();
     void restoreScroll(nextTarget);
   }
@@ -681,14 +775,22 @@
     persist();
   }
 
-  function commitCopyToPreview(nextVars: EnvVar[], noticeText: string) {
-    const target = envPreviewTarget;
+  function varWord(count: number): string {
+    return count === 1 ? 'variable' : 'variables';
+  }
+
+  function commitCopy(
+    target: EnvTarget,
+    nextEnv: EnvKind,
+    nextVars: EnvVar[],
+    noticeText: string,
+  ) {
     if (gridEl && !restoringScroll) {
       scrollByTarget[activeTarget] = gridEl.scrollTop;
     }
     lists[target] = nextVars.length > 0 ? [...nextVars, blankRow()] : [blankRow()];
-    if (activeSection === 'build') buildEnv = 'preview';
-    else runtimeEnv = 'preview';
+    if (activeSection === 'build') buildEnv = nextEnv;
+    else runtimeEnv = nextEnv;
     selected = [];
     confirmAction = null;
     runLog = [];
@@ -704,45 +806,47 @@
     }
   }
 
-  function requestCopyProdToPreview() {
+  function requestCopy(kind: CopyKind) {
     if (busy) return;
-    if (prodPreviewDiff.total === 0) {
+    const spec = getCopySpec(kind);
+    if (spec.diff.total === 0) {
       feedback = {
-        text: `No staged ${sectionLabel} Production variables to copy.`,
+        text: `No staged ${spec.sourceLabel} variables to copy.`,
         tone: 'neutral',
       };
       return;
     }
-    if (prodPreviewDiff.identical) {
+    if (spec.diff.identical) {
       feedback = {
-        text: `${sectionLabel} Previews Base already matches Production (${prodPreviewDiff.total}).`,
+        text: `${spec.destLabel} already matches ${spec.sourceLabel} (${spec.diff.total}).`,
         tone: 'neutral',
       };
       return;
     }
-    if (envPreviewCount === 0) {
-      applyCopyProdToPreview('replace');
+    if (spec.destCount === 0) {
+      applyCopy(kind, 'replace');
       return;
     }
-    openConfirm('copy-prod');
+    openConfirm(kind);
   }
 
-  function applyCopyProdToPreview(mode: 'replace' | 'add-missing') {
+  function applyCopy(kind: CopyKind, mode: 'replace' | 'add-missing') {
     if (busy) return;
-    const prodCount = prodPreviewDiff.total;
-    const addedCount = prodPreviewDiff.missing;
-    const nextVars = copyEnvVars(lists[envProdTarget], lists[envPreviewTarget], mode);
+    const spec = getCopySpec(kind);
+    const sourceCount = spec.diff.total;
+    const addedCount = spec.diff.missing;
+    const nextVars = copyEnvVars(lists[spec.sourceTarget], lists[spec.destTarget], mode);
     const noticeText =
       mode === 'add-missing'
-        ? `Added ${addedCount} new ${sectionLabel} Production ${addedCount === 1 ? 'variable' : 'variables'} to Previews Base.`
-        : envPreviewCount === 0
-          ? `Copied ${prodCount} ${sectionLabel} Production ${prodCount === 1 ? 'variable' : 'variables'} to Previews Base.`
-          : `Replaced ${sectionLabel} Previews Base with ${prodCount} ${prodCount === 1 ? 'variable' : 'variables'} from Production.`;
-    commitCopyToPreview(nextVars, noticeText);
+        ? `Added ${addedCount} new ${spec.sourceLabel} ${varWord(addedCount)} to ${spec.destLabel}.`
+        : spec.destCount === 0
+          ? `Copied ${sourceCount} ${spec.sourceLabel} ${varWord(sourceCount)} to ${spec.destLabel}.`
+          : `Replaced ${spec.destLabel} with ${sourceCount} ${varWord(sourceCount)} from ${spec.sourceLabel}.`;
+    commitCopy(spec.destTarget, spec.destEnv, nextVars, noticeText);
   }
 
   function copySelectedToPreview() {
-    if (busy || activeEnv !== 'production' || selected.length === 0) return;
+    if (busy || activeEnv !== 'production' || !envPreviewTabFound || selected.length === 0) return;
     const chosen = toPayload(
       selected.map((i) => rows[i]).filter((r): r is EnvVar => Boolean(r)),
     );
@@ -754,9 +858,11 @@
       return;
     }
     const nextVars = copyEnvVars(chosen, lists[envPreviewTarget], 'upsert');
-    commitCopyToPreview(
+    commitCopy(
+      envPreviewTarget,
+      'preview',
       nextVars,
-      `Copied ${chosen.length} selected ${chosen.length === 1 ? 'variable' : 'variables'} to ${sectionLabel} Previews Base.`,
+      `Copied ${chosen.length} selected ${varWord(chosen.length)} to ${sectionLabel} Previews Base.`,
     );
   }
 
@@ -774,7 +880,7 @@
     logOpen = false;
     lastRunState = null;
     feedback = {
-      text: `Staged ${parsed.length} ${parsed.length === 1 ? 'variable' : 'variables'} in ${targetShortLabel}.`,
+      text: `Staged ${parsed.length} ${parsed.length === 1 ? 'variable' : 'variables'} in ${hasEnvTabs ? targetShortLabel : sectionLabel}.`,
       tone: 'ok',
     };
     persist();
@@ -842,8 +948,8 @@
 
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
-      if (confirmAction === 'copy-prod') {
-        applyCopyProdToPreview('replace');
+      if (confirmAction === 'copy-prod' || confirmAction === 'copy-build') {
+        applyCopy(confirmAction, 'replace');
       } else if (confirmAction) {
         void confirm();
       } else if (canSync) {
@@ -854,7 +960,7 @@
 
   // ── Confirm dialog ─────────────────────────────────────────────────────────
 
-  function openConfirm(action: 'sync' | 'clear' | 'copy-prod') {
+  function openConfirm(action: 'sync' | 'clear' | CopyKind) {
     triggerEl = document.activeElement as HTMLElement | null;
     confirmAction = action;
   }
@@ -952,7 +1058,7 @@
         applyRunState({ status: 'stopped', target, message: msg, log: response.log });
         targetsStatus = {
           ...targetsStatus,
-          [target]: { found: response.found, rows: response.rows },
+          [target]: { ...targetsStatus[target], found: response.found, rows: response.rows },
         };
       } else if (!response.ok) {
         const msg = response.error ?? 'Something went wrong. Try again.';
@@ -972,7 +1078,7 @@
         applyRunState({ status: 'done', target, message: msg, log: response.log });
         targetsStatus = {
           ...targetsStatus,
-          [target]: { found: response.found, rows: response.rows },
+          [target]: { ...targetsStatus[target], found: response.found, rows: response.rows },
         };
       }
     } catch (err) {
@@ -1014,51 +1120,55 @@
 
   <nav class="tabs" aria-label="Variable scope">
     <div class="scope-actions">
-      <!-- svelte-ignore a11y_interactive_supports_focus -->
-      <div
-        class="env-switch"
-        role="tablist"
-        aria-label={`${sectionLabel} environment`}
-        onkeydown={(e) =>
-          onTablistKeydown(e, (dir) => {
-            const next = dir === 'first' ? 'production' : dir === 'last' ? 'preview' : activeEnv === 'production' ? 'preview' : 'production';
-            switchEnv(next);
-            document.getElementById(next === 'production' ? 'tab-env-prod' : 'tab-env-preview')?.focus();
-          })}
-      >
-        <button
-          type="button"
-          role="tab"
-          id="tab-env-prod"
-          class="env-pill"
-          class:is-active={activeEnv === 'production'}
-          aria-selected={activeEnv === 'production'}
-          tabindex={activeEnv === 'production' ? 0 : -1}
-          onclick={() => switchEnv('production')}
+      {#if hasEnvTabs}
+        <!-- svelte-ignore a11y_interactive_supports_focus -->
+        <div
+          class="env-switch"
+          role="tablist"
+          aria-label={`${sectionLabel} environment`}
+          onkeydown={(e) => {
+            if (!envProdTabFound || !envPreviewTabFound) return;
+            onTablistKeydown(e, (dir) => {
+              const next = dir === 'first' ? 'production' : dir === 'last' ? 'preview' : activeEnv === 'production' ? 'preview' : 'production';
+              switchEnv(next);
+              document.getElementById(next === 'production' ? 'tab-env-prod' : 'tab-env-preview')?.focus();
+            });
+          }}
         >
-          {#if envProdFound}
-            <span class="tab-dot" aria-hidden="true"></span>
+          {#if envProdTabFound}
+            <button
+              type="button"
+              role="tab"
+              id="tab-env-prod"
+              class="env-pill"
+              class:is-active={activeEnv === 'production'}
+              aria-selected={activeEnv === 'production'}
+              tabindex={activeEnv === 'production' ? 0 : -1}
+              onclick={() => switchEnv('production')}
+            >
+              <span class="tab-dot" aria-hidden="true"></span>
+              <span>Production</span>
+              <span class="tab-count">{envProdCount}</span>
+            </button>
           {/if}
-          <span>Production</span>
-          <span class="tab-count">{envProdCount}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tab-env-preview"
-          class="env-pill"
-          class:is-active={activeEnv === 'preview'}
-          aria-selected={activeEnv === 'preview'}
-          tabindex={activeEnv === 'preview' ? 0 : -1}
-          onclick={() => switchEnv('preview')}
-        >
-          {#if envPreviewFound}
-            <span class="tab-dot" aria-hidden="true"></span>
+          {#if envPreviewTabFound}
+            <button
+              type="button"
+              role="tab"
+              id="tab-env-preview"
+              class="env-pill"
+              class:is-active={activeEnv === 'preview'}
+              aria-selected={activeEnv === 'preview'}
+              tabindex={activeEnv === 'preview' ? 0 : -1}
+              onclick={() => switchEnv('preview')}
+            >
+              <span class="tab-dot" aria-hidden="true"></span>
+              <span>Previews Base</span>
+              <span class="tab-count">{envPreviewCount}</span>
+            </button>
           {/if}
-          <span>Previews Base</span>
-          <span class="tab-count">{envPreviewCount}</span>
-        </button>
-      </div>
+        </div>
+      {/if}
 
       {#if activeEnv === 'preview'}
         <button
@@ -1066,19 +1176,39 @@
           type="button"
           class="copy-env-btn"
           disabled={busy || envProdCount === 0}
-          onclick={requestCopyProdToPreview}
+          onclick={() => requestCopy('copy-prod')}
           aria-label={`Copy ${sectionLabel} Production variables to Previews Base`}
           title={envProdCount === 0
             ? `Stage ${sectionLabel} Production variables first`
             : prodPreviewDiff.identical
               ? `${sectionLabel} Previews Base already matches Production`
-              : `Copy ${envProdCount} staged ${sectionLabel} Production ${envProdCount === 1 ? 'variable' : 'variables'} to Previews Base`}
+              : `Copy ${envProdCount} staged ${sectionLabel} Production ${varWord(envProdCount)} to Previews Base`}
         >
           <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
             <rect x="1.75" y="4.25" width="7" height="8" rx="1.2" stroke="currentColor" stroke-width="1.25" />
             <path d="M5 4.25V2.75A1 1 0 0 1 6 1.75h5.25a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H8.75" stroke="currentColor" stroke-width="1.25" />
           </svg>
           <span>Copy from Prod</span>
+        </button>
+      {:else if activeSection === 'runtime'}
+        <button
+          id="copy-build-runtime-btn"
+          type="button"
+          class="copy-env-btn"
+          disabled={busy || buildProdCount === 0}
+          onclick={() => requestCopy('copy-build')}
+          aria-label="Copy Build Production variables to Runtime Production"
+          title={buildProdCount === 0
+            ? 'Stage Build Production variables first'
+            : buildRuntimeDiff.identical
+              ? 'Runtime Production already matches Build Production'
+              : `Copy ${buildProdCount} staged Build Production ${varWord(buildProdCount)} to Runtime Production`}
+        >
+          <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+            <rect x="1.75" y="4.25" width="7" height="8" rx="1.2" stroke="currentColor" stroke-width="1.25" />
+            <path d="M5 4.25V2.75A1 1 0 0 1 6 1.75h5.25a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H8.75" stroke="currentColor" stroke-width="1.25" />
+          </svg>
+          <span>Copy from Build</span>
         </button>
       {/if}
     </div>
@@ -1317,9 +1447,20 @@
               type="button"
               class="btn secondary sm"
               disabled={busy}
-              onclick={requestCopyProdToPreview}
+              onclick={() => requestCopy('copy-prod')}
             >
-              Copy {envProdCount} {envProdCount === 1 ? 'variable' : 'variables'} from {sectionLabel} Production
+              Copy {envProdCount} {varWord(envProdCount)} from {sectionLabel} Production
+            </button>
+          </div>
+        {:else if activeSection === 'runtime' && activeEnv === 'production' && buildProdCount > 0}
+          <div class="empty-actions">
+            <button
+              type="button"
+              class="btn secondary sm"
+              disabled={busy}
+              onclick={() => requestCopy('copy-build')}
+            >
+              Copy {buildProdCount} {varWord(buildProdCount)} from Build Production
             </button>
           </div>
         {/if}
@@ -1405,7 +1546,7 @@
       </div>
 
       <div class="footer-right">
-        {#if activeEnv === 'production'}
+        {#if activeEnv === 'production' && envPreviewTabFound}
           <button
             class="btn secondary"
             type="button"
@@ -1453,7 +1594,7 @@
           onclick={() => openConfirm('clear')}
           aria-label={`Clear all ${targetFullLabel} variables from Cloudflare`}
           title={!connected
-            ? `Open Cloudflare Workers → Settings (${targetShortLabel}) first`
+            ? `Open Cloudflare Workers → Settings (${hasEnvTabs ? targetShortLabel : sectionLabel}) first`
             : `Delete all ${targetFullLabel} variables from Cloudflare`}
         >
           Clear Cloudflare
@@ -1472,7 +1613,7 @@
               ? `Remove all ${cfRowCount} ${targetFullLabel} variables from Cloudflare (Ctrl+Enter)`
               : `Sync ${payload.length} ${targetFullLabel} variable${payload.length === 1 ? '' : 's'} to Cloudflare (Ctrl+Enter)`}
           title={!connected
-            ? `Open Cloudflare Workers → Settings (${targetShortLabel}) first`
+            ? `Open Cloudflare Workers → Settings (${hasEnvTabs ? targetShortLabel : sectionLabel}) first`
             : issues.length > 0
               ? (firstIssue ?? 'Fix errors first')
               : willClearViaSync
@@ -1510,32 +1651,32 @@
       bind:this={dialogEl}
     >
       <div class="dialog">
-        {#if confirmAction === 'copy-prod'}
+        {#if activeCopySpec}
           <h2 id="confirm-title">
-            Copy {prodPreviewDiff.total} {sectionLabel} Production {prodPreviewDiff.total === 1 ? 'variable' : 'variables'} to Previews Base?
+            Copy {activeCopySpec.diff.total} {activeCopySpec.sourceLabel} {varWord(activeCopySpec.diff.total)} to {activeCopySpec.destLabel}?
           </h2>
           <p id="confirm-desc">
-            {#if prodPreviewDiff.missing > 0}
-              {sectionLabel} Previews Base already has {envPreviewCount} staged {envPreviewCount === 1 ? 'variable' : 'variables'}. Add the {prodPreviewDiff.missing} missing {prodPreviewDiff.missing === 1 ? 'variable' : 'variables'} to keep existing Preview overrides, or replace the whole list.
+            {#if activeCopySpec.diff.missing > 0}
+              {activeCopySpec.destLabel} already has {activeCopySpec.destCount} staged {varWord(activeCopySpec.destCount)}. Add the {activeCopySpec.diff.missing} missing {varWord(activeCopySpec.diff.missing)} to {activeCopySpec.existingNote}, or replace the whole list.
             {:else}
-              {sectionLabel} Previews Base already has {envPreviewCount} staged {envPreviewCount === 1 ? 'variable' : 'variables'} with matching names, including different values or secret flags.
+              {activeCopySpec.destLabel} already has {activeCopySpec.destCount} staged {varWord(activeCopySpec.destCount)} with matching names, including different values or secret flags.
             {/if}
           </p>
           <div class="dialog-actions">
             <button class="btn secondary" type="button" onclick={cancelConfirm}>Cancel</button>
-            {#if prodPreviewDiff.missing > 0}
+            {#if activeCopySpec.diff.missing > 0}
               <button
                 class="btn secondary"
                 type="button"
-                onclick={() => applyCopyProdToPreview('add-missing')}
+                onclick={() => applyCopy(activeCopySpec.kind, 'add-missing')}
               >
-                Add {prodPreviewDiff.missing} new
+                Add {activeCopySpec.diff.missing} new
               </button>
             {/if}
             <button
               class="btn primary"
               type="button"
-              onclick={() => applyCopyProdToPreview('replace')}
+              onclick={() => applyCopy(activeCopySpec.kind, 'replace')}
             >
               Replace all
             </button>

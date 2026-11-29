@@ -12,6 +12,7 @@ export interface EnvVar {
 
 export type TargetStatus = {
   found: boolean;
+  tabFound: boolean;
   rows: number;
 };
 
@@ -203,39 +204,43 @@ export function validateRows(rows: EnvVar[], target: EnvTarget = 'build-producti
 
 export type CopyMode = 'replace' | 'add-missing' | 'upsert';
 
-export type ProdPreviewDiff = {
+export type EnvDiff = {
   total: number;
   missing: number;
   shared: number;
   identical: boolean;
 };
 
-export function diffProdToPreview(prodRows: EnvVar[], previewRows: EnvVar[]): ProdPreviewDiff {
-  const prodVars = toPayload(prodRows);
-  const previewVars = toPayload(previewRows);
-  const previewNames = new Set(previewVars.map((row) => row.var_name));
+export type ProdPreviewDiff = EnvDiff;
+
+export function diffEnvVars(sourceRows: EnvVar[], targetRows: EnvVar[]): EnvDiff {
+  const sourceVars = toPayload(sourceRows);
+  const targetVars = toPayload(targetRows);
+  const targetNames = new Set(targetVars.map((row) => row.var_name));
 
   let missing = 0;
-  for (const item of prodVars) {
-    if (!previewNames.has(item.var_name)) missing++;
+  for (const item of sourceVars) {
+    if (!targetNames.has(item.var_name)) missing++;
   }
 
   const identical =
-    prodVars.length === previewVars.length &&
-    prodVars.every(
+    sourceVars.length === targetVars.length &&
+    sourceVars.every(
       (item, index) =>
-        item.var_name === previewVars[index]!.var_name &&
-        item.value === previewVars[index]!.value &&
-        item.is_secret === previewVars[index]!.is_secret,
+        item.var_name === targetVars[index]!.var_name &&
+        item.value === targetVars[index]!.value &&
+        item.is_secret === targetVars[index]!.is_secret,
     );
 
   return {
-    total: prodVars.length,
+    total: sourceVars.length,
     missing,
-    shared: prodVars.length - missing,
+    shared: sourceVars.length - missing,
     identical,
   };
 }
+
+export const diffProdToPreview = diffEnvVars;
 
 /**
  * Copies named staged variables from a source list into a target list,
